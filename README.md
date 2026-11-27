@@ -134,3 +134,7 @@ For installation instructions and step-by-step tutorials, see the [DeSCORT docum
 | Cross-perturbation types | [08_three_type](tutorials/08_three_type/README.md) | CRISPR / Compound / ORF → shared-representation analysis |
 
 Configure paths inside the download scripts and run them directly. The preprocessing tutorial has five steps; launch its Bash scripts from `tutorials/01_preprocess_data`. See each task README for its entry points and parameters, and the [tutorial overview](tutorials/README.md) for the complete workflow.
+
+## License
+
+DeSCORT is licensed under the [MIT License](LICENSE).
