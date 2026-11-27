@@ -137,4 +137,4 @@ Configure paths inside the download scripts and run them directly. The preproces
 
 ## License
 
-DeSCORT is licensed under the [MIT License](LICENSE).
+DeSCORT is licensed under the MIT License.
