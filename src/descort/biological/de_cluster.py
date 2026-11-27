@@ -24,6 +24,7 @@ import textwrap
 import os
 import pickle
 import sys
+from .output import figure_stem, qa_directory, set_output_root
 from pathlib import Path
 
 os.environ.setdefault('MPLCONFIGDIR', '/tmp/mpl_integrated_embedding_cluster')
@@ -36,7 +37,9 @@ import matplotlib as mpl
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
 from matplotlib.lines import Line2D
+from matplotlib.font_manager import FontProperties, findfont
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
@@ -89,6 +92,8 @@ def argument_parser():
     p.add_argument('--n-clusters', type=int, default=10)
     p.add_argument('--stability-seeds', type=int, default=5)
     p.add_argument('--kmeans-n-init', type=int, default=20)
+    p.add_argument('--clustering-seed', type=int, default=None,
+                   help='Use this exact KMeans seed for downstream clusters; still evaluate stability across seeds')
     p.add_argument('--top-k-export', type=int, default=50)
     p.add_argument('--top-k-eval', type=int, default=20)
     p.add_argument('--pair-permutations', type=int, default=200)
@@ -140,7 +145,8 @@ def configure(args):
                            ([args.query_gene] if isinstance(args.query_gene, str) else args.query_gene) if str(g).strip()))
     if not args.query_gene: raise ValueError('At least one query gene is required')
     ARGS=args; SEED=args.seed; OUT=args.output_dir.resolve()
-    RESULTS=OUT/'results'; FIGURES=OUT/'figures'; QA=OUT/'qa'; PROFILES=RESULTS/'profiles'
+    set_output_root(OUT)
+    RESULTS=OUT/'results'; FIGURES=OUT/'figures'; QA=qa_directory(); PROFILES=RESULTS/'profiles'
     for folder in [RESULTS, FIGURES, QA, PROFILES]:folder.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s | %(levelname)s | %(message)s',
                         handlers=[logging.StreamHandler(),logging.FileHandler(OUT/f'{args.stage}.log')])
@@ -229,6 +235,7 @@ def panel_label(ax, label: str, *, inside: bool = False, offset=None) -> None:
 
 def save_figure(fig, stem: Path, *, multi_panel: bool = False, exclude_axes=None) -> None:
     """Apply the render-time geometry gate and export editable publication files."""
+    shared_io.apply_black_plot_style(fig)
     fig.canvas.draw()
     require_matplotlib_panel_alignment(
         fig,
@@ -240,6 +247,7 @@ def save_figure(fig, stem: Path, *, multi_panel: bool = False, exclude_axes=None
         exclude_axes=exclude_axes or [],
         strict=True,
     )
+    stem = figure_stem(stem)
     for extension in dict.fromkeys(ARGS.figure_formats):
         fig.savefig(str(stem)+'.'+extension, dpi=ARGS.png_dpi, bbox_inches='tight')
     plt.close(fig)
@@ -715,8 +723,14 @@ def select_embedding_clustering(model_z: np.ndarray) -> tuple[np.ndarray, pd.Dat
             ])
             for i in range(len(label_runs))
         ]
+        fixed_seed = getattr(ARGS, 'clustering_seed', None)
         representative_run = int(np.argmax(mean_ari_by_run))
+        representative_seed = seeds[representative_run]
         representative = label_runs[representative_run]
+        if fixed_seed is not None:
+            representative_seed = fixed_seed
+            representative = (label_runs[seeds.index(fixed_seed)] if fixed_seed in seeds else
+                KMeans(n_clusters=k, random_state=fixed_seed, n_init=ARGS.kmeans_n_init).fit_predict(model_z))
         counts = np.bincount(representative)
         rows.append({
             'k': k,
@@ -724,7 +738,8 @@ def select_embedding_clustering(model_z: np.ndarray) -> tuple[np.ndarray, pd.Dat
             'silhouette_cosine_sd_5_seeds': float(np.std(silhouette_values)),
             'stability_pairwise_ARI_mean_5_seeds': float(np.mean(pairwise_ari)),
             'stability_pairwise_ARI_sd_5_seeds': float(np.std(pairwise_ari)),
-            'representative_seed': seeds[representative_run],
+            'representative_seed': representative_seed,
+            'representative_selection': 'fixed_seed' if fixed_seed is not None else 'maximum_mean_ARI',
             'min_cluster_size': int(counts.min()),
             'median_cluster_size': float(np.median(counts)),
             'max_cluster_size': int(counts.max()),
@@ -1505,17 +1520,28 @@ def top20_database_support_table(
 
 def plot_cluster_map(umap_xy, labels, cluster_table):
     """Export cluster coordinates and sizes as two independent figures."""
+    font_path = RESOURCE_ROOT.parent / 'tutorials/09_paper_plot_code/code/fonts/arial/Arialbd.TTF'
+    if not font_path.is_file():
+        font_path = findfont(FontProperties(family='Arial', weight='bold'),
+                             fallback_to_default=False)
+    label_font = FontProperties(fname=str(font_path), size=10, weight='bold')
     fig, ax = plt.subplots(figsize=(5.2, 4.6), constrained_layout=True)
     cmap = plt.get_cmap('tab20', len(np.unique(labels)))
-    ax.scatter(umap_xy[:, 0], umap_xy[:, 1], c=labels, cmap=cmap,
-               s=9, alpha=.78, linewidths=0, rasterized=True)
+    points = ax.scatter(umap_xy[:, 0], umap_xy[:, 1], c=labels, cmap=cmap,
+                        s=9, alpha=.78, linewidths=0, rasterized=True)
     for cluster in sorted(np.unique(labels)):
         center = np.nanmedian(umap_xy[labels == cluster], axis=0)
-        ax.text(*center, str(int(cluster)), ha='center', va='center', fontsize=6.5,
-                fontweight='bold', color='white', zorder=5,
-                bbox=dict(boxstyle='round,pad=0.18', facecolor='#20262A',
-                          edgecolor='white', linewidth=.45, alpha=.88))
+        ax.text(*center, str(int(cluster)), ha='center', va='center',
+                fontproperties=label_font, color=points.cmap(points.norm(cluster)), zorder=5,
+                gid='cluster-colored-label',
+                path_effects=[
+                    path_effects.Stroke(linewidth=1.0, foreground=(0, 0, 0, 1.0)),
+                    path_effects.Normal(),
+                ])
     ax.set(xlabel='UMAP 1', ylabel='UMAP 2', title='Embedding-only clusters')
+    ax.spines[['top', 'right']].set_visible(False)
+    ax.spines[['left', 'bottom']].set_visible(True)
+    ax.tick_params(top=False, right=False)
     save_figure(fig, FIGURES/'figure1_unsupervised_clusters')
     counts = pd.Series(labels).value_counts().sort_index()
     selected_k = int(cluster_table.loc[cluster_table['selected'], 'k'].iloc[0])
@@ -1647,7 +1673,7 @@ def plot_differential_heatmap(matrix):
                 exclude_axes=[g.ax_row_dendrogram, g.ax_col_dendrogram, g.cax])
 
 
-def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame) -> None:
+def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame, *, standalone_only: bool = False) -> None:
     compartment_categories = ['Cells', 'Cytoplasm', 'Nuclei', 'Other']
     channel_categories = ['DNA', 'Mito', 'AGP', 'ER', 'RNA', 'WGA', 'Other']
     channel_colors = {
@@ -1690,7 +1716,7 @@ def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame) -> None
             values = comp_pivot[category].to_numpy()
             axes[row_index, 0].bar(
                 x, values, bottom=bottom, color=COLORS[category],
-                label=category, width=0.82,
+                label=category, width=0.82, edgecolor='white', linewidth=0.5,
             )
             bottom += values
         bottom = np.zeros(len(channel_pivot))
@@ -1698,7 +1724,7 @@ def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame) -> None
             values = channel_pivot[category].to_numpy()
             axes[row_index, 1].bar(
                 x, values, bottom=bottom, color=channel_colors[category],
-                label=category, width=0.82,
+                label=category, width=0.82, edgecolor='white', linewidth=0.5,
             )
             bottom += values
         for ax, title in zip(
@@ -1758,7 +1784,10 @@ def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame) -> None
         channel_handles, channel_labels, ncol=max(1, min(7, len(channel_present))), frameon=False, loc='upper center',
         bbox_to_anchor=(0.75, 0.985), fontsize=6.5,
     )
-    save_figure(fig, FIGURES / 'figure4_feature_composition_purity', multi_panel=True)
+    if standalone_only:
+        plt.close(fig)
+    else:
+        save_figure(fig, FIGURES / 'figure4_feature_composition_purity', multi_panel=True)
     for direction in ['Up', 'Down']:
         sub = composition[(composition.direction == direction) & (composition.category_type == 'channel')]
         pivot = sub.pivot(index='cluster', columns='category', values='percentage').fillna(0)
@@ -1769,12 +1798,29 @@ def plot_feature_purity(composition: pd.DataFrame, purity: pd.DataFrame) -> None
         x = np.arange(len(pivot)); bottom = np.zeros(len(pivot))
         for category in present:
             ax.bar(x, pivot[category], bottom=bottom, color=channel_colors[category],
-                   width=.82, label=category)
+                   width=.82, label=category, edgecolor='white', linewidth=0.5)
             bottom += pivot[category].to_numpy()
+        # Annotate the absolute DE-feature count inside each largest channel
+        # segment. Label every tied maximum; skip clusters with no DE features.
+        counts = sub.pivot(index='cluster', columns='category', values='feature_n').fillna(0)
+        counts = counts.reindex(index=pivot.index, columns=present, fill_value=0)
+        for index, cluster in enumerate(pivot.index):
+            maximum = counts.loc[cluster].max()
+            if maximum <= 0:
+                continue
+            for category in present:
+                if counts.loc[cluster, category] != maximum:
+                    continue
+                category_index = present.index(category)
+                base = float(pivot.loc[cluster, present[:category_index]].sum())
+                center = base + float(pivot.loc[cluster, category]) / 2
+                ax.text(x[index], center, str(int(maximum)), ha='center', va='center',
+                        fontsize=8, fontweight='bold', color='white', zorder=5,
+                        gid='channel-count-label')
         ax.set(xlabel='Cluster', ylabel='Feature fraction (%)', ylim=(0,100),
                title=f'{direction}: channel mix')
         step = max(1, int(np.ceil(len(pivot)/25)))
-        ax.set_xticks(x[::step], pivot.index.astype(str)[::step], rotation=90)
+        ax.set_xticks(x[::step], pivot.index.astype(str)[::step], rotation=0)
         ax.legend(loc='lower center', bbox_to_anchor=(.5,1.12),
                   ncol=max(1,len(present)), frameon=False)
         save_figure(fig, FIGURES/f'figure4_{direction.lower()}_channel_mix')
@@ -1794,12 +1840,27 @@ def plot_pathway_validation(
     count_plot = counts.T
     x = np.arange(len(count_plot))
     width = 0.34
+    gap = 0.06
+    offset = (width + gap) / 2
     descort_counts = count_plot['DeSCORT'] if 'DeSCORT' in count_plot else np.zeros(len(count_plot))
     original_counts = count_plot['Original'] if 'Original' in count_plot else np.zeros(len(count_plot))
     fig, ax = plt.subplots(figsize=(4.2, 3.2))
     fig.subplots_adjust(left=0.19, right=0.98, bottom=0.28, top=0.86)
-    ax.bar(x - width/2, descort_counts, width, color=COLORS['DeSCORT'], label='DeSCORT')
-    ax.bar(x + width/2, original_counts, width, color=COLORS['Original'], label='Original')
+    descort_bars = ax.bar(
+        x - offset, descort_counts, width, color=COLORS['DeSCORT'],
+        label='DeSCORT', edgecolor='none', linewidth=0,
+    )
+    original_bars = ax.bar(
+        x + offset, original_counts, width, color=COLORS['Original'],
+        label='Original', edgecolor='none', linewidth=0,
+    )
+    for bars in (descort_bars, original_bars):
+        ax.bar_label(bars, fmt='%d', padding=3, fontsize=7, color='black')
+    maximum = max(float(np.max(descort_counts)), float(np.max(original_counts)), 1.0)
+    ax.set_ylim(0, maximum * 1.18)
+    ax.spines[['top', 'right']].set_visible(False)
+    ax.spines[['left', 'bottom']].set_visible(True)
+    ax.tick_params(top=False, right=False)
     ax.set_xticks(x, labels, rotation=0, ha='center', fontsize=6)
     ax.set(ylabel='Significant cluster–term tests', title='Cluster pathway enrichment')
     ax.legend(frameon=False, loc='upper center', bbox_to_anchor=(.5,-.20), ncol=2, fontsize=7)
@@ -1824,25 +1885,27 @@ def _significance_stars(pvalue: float) -> str:
 
 def _draw_paired_distance_panel(
     ax, subset: pd.DataFrame, summary_row: pd.Series, title: str, seed_offset: int = 0,
+    *, box_alpha: float = 0.72, point_alpha: float = 0.24,
 ) -> None:
     model_values = subset['mean_distance_model'].to_numpy(dtype=float)
     original_values = subset['mean_distance_original'].to_numpy(dtype=float)
     values = [model_values, original_values]
     boxplot = ax.boxplot(
         values, positions=[0, 1], widths=0.48, patch_artist=True, showfliers=False,
-        medianprops={'color': '#20262A', 'linewidth': 1.25},
-        boxprops={'edgecolor': '#505A60', 'linewidth': 0.8},
-        whiskerprops={'color': '#505A60', 'linewidth': 0.8},
-        capprops={'color': '#505A60', 'linewidth': 0.8},
+        medianprops={'color': 'black', 'linewidth': 1.25},
+        boxprops={'edgecolor': 'black', 'linewidth': 0.4},
+        whiskerprops={'color': 'black', 'linewidth': 0.4},
+        capprops={'color': 'black', 'linewidth': 0.4},
     )
     for patch, color in zip(boxplot['boxes'], [COLORS['DeSCORT'], COLORS['Original']]):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.72)
+        # Only the fill is translucent; the black outline remains opaque.
+        patch.set_facecolor(mpl.colors.to_rgba(color, box_alpha))
+        patch.set_alpha(None)
     rng = np.random.default_rng(SEED + 600 + seed_offset)
     jitter_model = np.clip(rng.normal(0, 0.052, len(model_values)), -0.13, 0.13)
     jitter_original = np.clip(rng.normal(1, 0.052, len(original_values)), 0.87, 1.13)
-    ax.scatter(jitter_model, model_values, s=10, color=COLORS['DeSCORT'], alpha=0.24, edgecolors='none', rasterized=True, zorder=2)
-    ax.scatter(jitter_original, original_values, s=10, color=COLORS['Original'], alpha=0.24, edgecolors='none', rasterized=True, zorder=2)
+    ax.scatter(jitter_model, model_values, s=10, color=COLORS['DeSCORT'], alpha=point_alpha, edgecolors='none', rasterized=False, clip_on=False, zorder=2)
+    ax.scatter(jitter_original, original_values, s=10, color=COLORS['Original'], alpha=point_alpha, edgecolors='none', rasterized=False, clip_on=False, zorder=2)
     ax.scatter([0, 1], [model_values.mean(), original_values.mean()], marker='D', s=30,
                color=[COLORS['DeSCORT'], COLORS['Original']], edgecolor='black', linewidth=0.45, zorder=4)
     combined = np.r_[model_values, original_values]
@@ -1866,28 +1929,62 @@ def _draw_paired_distance_panel(
     ax.tick_params(axis='both', labelsize=7, colors='#34434A')
 
 
+def build_cluster_biological_distance_lollipop(
+    distance_table: pd.DataFrame, distance_summary: pd.DataFrame,
+):
+    """Compare equal-unit database means on a shared zero baseline.
+
+    Order databases by the ascending mean of the two method means. The stems
+    show descriptive means, not uncertainty or independent-run replicates.
+    """
+    columns = ['mean_distance_model', 'mean_distance_original']
+    means = distance_table.groupby('database_group', sort=True)[columns].mean()
+    if means.empty or not np.isfinite(means.to_numpy()).all():
+        raise ValueError('Figure 12 requires finite database distance means')
+    reference = distance_summary.set_index('database_group').loc[means.index, columns]
+    if not np.allclose(means.to_numpy(), reference.to_numpy(), rtol=1e-10, atol=1e-12):
+        raise ValueError('Figure 12 unit means disagree with the saved summary')
+    order = means.mean(axis=1).sort_values(ascending=True, kind='stable').index.tolist()
+    means = means.loc[order]
+    with plt.rc_context({'font.size': 9}):
+        fig, ax = plt.subplots(figsize=(5.5, 4.2))
+        fig.subplots_adjust(left=.12, right=.98, bottom=.22, top=.76)
+        x = np.arange(len(order)) * .7
+        for method, column, offset in [
+            ('DeSCORT', 'mean_distance_model', -.12),
+            ('Original', 'mean_distance_original', .12),
+        ]:
+            values = means[column].to_numpy()
+            ax.vlines(x + offset, 0, values, color=COLORS[method], linewidth=1.7)
+            ax.scatter(x + offset, values, s=85, color=COLORS[method],
+                       edgecolor='white', linewidth=.6, zorder=3, label=method)
+            for position, value in zip(x + offset, values):
+                ax.annotate(f'{value:.3f}', (position, value), xytext=(0, 8),
+                            textcoords='offset points', ha='center', va='bottom',
+                            fontsize=8, color='black', zorder=4)
+        ax.set_xticks(x, [name.replace('_', ' ') for name in order])
+        ax.set_xlim(x[0] - .35, x[-1] + .35)
+        ax.set_ylim(0, float(means.to_numpy().max()) + .13)
+        ax.set_xlabel('Database', labelpad=9)
+        ax.set_ylabel('Mean within-unit cosine distance')
+        ax.set_title('Biological compactness by database', fontsize=12, pad=36)
+        ax.legend(loc='lower center', bbox_to_anchor=(.5, 1.025), ncol=2, frameon=False)
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.tick_params(colors='black', labelsize=9)
+        ax.set_axisbelow(True)
+        ax.yaxis.grid(False)
+        fig.text(.5, .045,
+                 'Both methods share a zero baseline; lower distance indicates more compact profiles.',
+                 ha='center', fontsize=8)
+    return fig
+
+
 def plot_cluster_biological_distance_by_database(
     distance_table: pd.DataFrame, distance_summary: pd.DataFrame,
 ) -> None:
-    order = ['CORUM', 'STRING', 'GO_BP', 'GO_CC', 'GO_MF', 'KEGG']
-    display_names = {'GO_BP': 'GO BP', 'GO_CC': 'GO CC', 'GO_MF': 'GO MF'}
-    fig, axes = plt.subplots(2, 3, figsize=(9.4, 6.0), sharey=False, dpi=300)
-    fig.subplots_adjust(left=0.085, right=0.985, bottom=0.10, top=0.90, hspace=0.42, wspace=0.32)
-    for index, (ax, group) in enumerate(zip(axes.ravel(), order)):
-        subset = distance_table[distance_table['database_group'] == group]
-        summary_match = distance_summary[distance_summary['database_group'] == group]
-        if subset.empty or summary_match.empty:
-            ax.text(0.5, 0.5, 'No eligible units', transform=ax.transAxes, ha='center', va='center')
-            ax.set_title(group)
-        else:
-            _draw_paired_distance_panel(ax, subset, summary_match.iloc[0], display_names.get(group, group), index)
-        if index % 3 == 0:
-            ax.set_ylabel('Mean within-unit cosine distance', fontsize=7.5)
-        panel_label(ax, chr(ord('a') + index), inside=True, offset=(10, -4))
-    fig.suptitle('Within-cluster biological compactness by database', fontsize=11, fontweight='bold', y=0.975)
-    fig.text(0.5, 0.025, 'Lower distance indicates a more compact biological unit; paired one-sided Wilcoxon test',
-             ha='center', va='center', fontsize=6.5, color='#52616A')
-    save_figure(fig, FIGURES / 'figure6c_cluster_pathway_distance_by_database', multi_panel=True)
+    """Export Figure 12 using the shared paired vertical-lollipop renderer."""
+    fig = build_cluster_biological_distance_lollipop(distance_table, distance_summary)
+    save_figure(fig, FIGURES / 'figure6c_cluster_pathway_distance_by_database')
 
 
 def plot_cluster_biological_distance_overall(
@@ -1935,8 +2032,10 @@ def plot_case_comparison(cases: pd.DataFrame) -> None:
     y = np.arange(len(case_plot))
     fig, ax = plt.subplots(figsize=(7.4, max(4.8, 0.46 * len(case_plot) + 2.4)))
     fig.subplots_adjust(left=0.50, right=0.96, bottom=0.16, top=0.90)
-    ax.scatter(case_plot['model_delta_vs_random'], y, color=COLORS['DeSCORT'], s=32, zorder=3)
-    ax.scatter(case_plot['original_delta_vs_random'], y, color=COLORS['Original'], s=32, zorder=3)
+    ax.scatter(case_plot['model_delta_vs_random'], y, color=COLORS['DeSCORT'],
+               s=32, edgecolors='none', linewidths=0, zorder=3)
+    ax.scatter(case_plot['original_delta_vs_random'], y, color=COLORS['Original'],
+               s=32, edgecolors='none', linewidths=0, zorder=3)
     for yi, row in case_plot.iterrows():
         ax.plot(
             [row['original_delta_vs_random'], row['model_delta_vs_random']], [yi, yi],
@@ -2031,10 +2130,9 @@ def plot_case_umap(cases: pd.DataFrame, umap_xy: np.ndarray, genes: np.ndarray) 
     for index in placement_order:
         name, case_genes = records[index]
         color = case_colors[index]
-        rgb = np.asarray(mpl.colors.to_rgb(color))
-        text_color = tuple(np.clip(rgb * 0.76, 0, 1))
         clean_name = re.sub(r'\s*\(CORUM:\s*\d+\)', '', name).replace('_', ' ')
-        label = ax.text(anchors[index][0], anchors[index][1], '\n'.join(textwrap.wrap(clean_name, width=22, break_long_words=False, break_on_hyphens=False)), ha='center', va='center', fontsize=7.4, fontweight='semibold', linespacing=1.08, color=text_color, zorder=5)
+        label = ax.text(anchors[index][0], anchors[index][1], '\n'.join(textwrap.wrap(clean_name, width=22, break_long_words=False, break_on_hyphens=False)), ha='center', va='center', fontsize=7.4, fontweight='semibold', linespacing=1.08, color=color, zorder=5,
+                        gid='pathway-colored-label')
         best = None
         for dx_pt, dy_pt in candidate_offsets:
             candidate_pixel = anchor_pixels[index] + pixels_per_point * np.array([dx_pt, dy_pt])
@@ -2079,8 +2177,10 @@ def plot_selected_pathway_comparison(selected: pd.DataFrame) -> None:
     fig, ax = plt.subplots(figsize=(7.4, max(4.8, 0.34 * len(selected) + 2.8)))
     fig.subplots_adjust(left=0.50, right=0.96, bottom=0.16, top=0.90)
 
-    ax.scatter(selected['model_delta_vs_random'], y, s=32, color=COLORS['DeSCORT'], zorder=3)
-    ax.scatter(selected['original_delta_vs_random'], y, s=32, color=COLORS['Original'], zorder=3)
+    ax.scatter(selected['model_delta_vs_random'], y, s=32, color=COLORS['DeSCORT'],
+               edgecolors='none', linewidths=0, zorder=3)
+    ax.scatter(selected['original_delta_vs_random'], y, s=32, color=COLORS['Original'],
+               edgecolors='none', linewidths=0, zorder=3)
     for yi, row in selected.iterrows():
         ax.plot(
             [row['original_delta_vs_random'], row['model_delta_vs_random']], [yi, yi],
@@ -2196,14 +2296,12 @@ def plot_selected_pathway_umap(
     for index in placement_order:
         database, pathway_name, pathway_genes = pathway_rows[index]
         color = pathway_colors[index]
-        rgb = np.asarray(mpl.colors.to_rgb(color))
-        text_color = tuple(np.clip(rgb * 0.76, 0, 1))
         clean_name = re.sub(r'\s*\(GO:\d+\)', '', str(pathway_name)).replace('_', ' ')
         label = ax.text(
             anchors[index][0], anchors[index][1],
             '\n'.join(textwrap.wrap(clean_name, width=22, break_long_words=False, break_on_hyphens=False)),
             ha='center', va='center', fontsize=7.4, fontweight='semibold',
-            linespacing=1.08, color=text_color, zorder=5,
+            linespacing=1.08, color=color, zorder=5, gid='pathway-colored-label',
         )
         best = None
         for dx_pt, dy_pt in candidate_offsets:

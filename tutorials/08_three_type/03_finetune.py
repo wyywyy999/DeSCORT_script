@@ -8,6 +8,9 @@ if str(_SOURCE) not in _sys.path:
 import os
 import sys
 import logging
+import json
+import math
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -31,17 +34,84 @@ logger = logging.getLogger(__name__)
 from descort.training import LossLoggingCallback
 
 
+@dataclass
+class TrainLossEarlyStoppingArguments:
+    train_loss_early_stopping: bool = field(default=False)
+    train_loss_patience: int = field(default=10)
+    train_loss_min_delta: float = field(default=0.01)
+
+
+class EpochTrainLossEarlyStopping(TrainerCallback):
+    """Monitor Trainer's mean loss over each epoch, across all training ranks."""
+
+    def __init__(self, patience=10, min_delta=0.01):
+        if patience < 1 or not math.isfinite(min_delta) or min_delta < 0:
+            raise ValueError('Require patience >= 1 and finite min_delta >= 0')
+        self.patience = patience
+        self.min_delta = min_delta
+        self.reference_loss = None
+        self.bad_epochs = 0
+        self.history = []
+        self.stopped_epoch = None
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not logs or 'loss' not in logs:
+            return control
+        # Epoch logging is required below; ignore a final incomplete epoch.
+        if state.epoch is None or not math.isclose(state.epoch, round(state.epoch), abs_tol=1e-6):
+            return control
+        epoch = int(round(state.epoch))
+        if epoch < 1 or (self.history and epoch <= self.history[-1]['epoch']):
+            return control
+        loss = float(logs['loss'])
+        if not math.isfinite(loss):
+            raise ValueError(f'Nonfinite mean training loss at epoch {epoch}: {loss}')
+        improved = self.reference_loss is None or (
+            loss < self.reference_loss
+            and self.reference_loss - loss >= self.min_delta - 1e-12
+        )
+        if improved:
+            self.reference_loss = loss
+            self.bad_epochs = 0
+        else:
+            self.bad_epochs += 1
+        self.history.append(dict(epoch=epoch, mean_train_loss=loss,
+                                 reference_loss=self.reference_loss,
+                                 improved=improved, bad_epochs=self.bad_epochs))
+        logger.info('Train-loss early stopping: epoch=%d loss=%.4f reference=%.4f '
+                    'epochs_without_improvement=%d/%d min_delta=%g',
+                    epoch, loss, self.reference_loss, self.bad_epochs,
+                    self.patience, self.min_delta)
+        if self.bad_epochs >= self.patience:
+            self.stopped_epoch = epoch
+            control.should_training_stop = True
+            control.should_save = True
+            logger.info('Stopping at epoch %d; saving the final model.', epoch)
+        return control
+
+
 def main():
     parser = HfArgumentParser(
-        (ModelArguments, DataArguments, FinetuneDataArguments, TrainingArguments)
+        (ModelArguments, DataArguments, FinetuneDataArguments, TrainingArguments,
+         TrainLossEarlyStoppingArguments)
     )
-    model_args, dataset_args, finetune_args, training_args = (
+    model_args, dataset_args, finetune_args, training_args, early_stop_args = (
         parser.parse_args_into_dataclasses()
     )
     model_args: ModelArguments
     dataset_args: DataArguments
     finetune_args: FinetuneDataArguments
     training_args: TrainingArguments
+
+    early_stop_callback = None
+    if early_stop_args.train_loss_early_stopping:
+        if (training_args.logging_strategy != 'epoch'
+                or training_args.logging_first_step
+                or training_args.logging_nan_inf_filter):
+            raise ValueError('Train-loss early stopping requires --logging_strategy=epoch '
+                             '--logging_first_step=False --logging_nan_inf_filter=False')
+        early_stop_callback = EpochTrainLossEarlyStopping(
+            early_stop_args.train_loss_patience, early_stop_args.train_loss_min_delta)
 
     if (
         os.path.exists(training_args.output_dir)
@@ -157,7 +227,8 @@ def main():
         args=training_args,
         train_dataset=train_dataset,
         data_collator=collator,
-        callbacks=[LossLoggingCallback()],
+        callbacks=[LossLoggingCallback()] + (
+            [early_stop_callback] if early_stop_callback is not None else []),
     )
 
     Path(training_args.output_dir).mkdir(parents=True, exist_ok=True)
@@ -166,6 +237,16 @@ def main():
     trainer.train(resume_from_checkpoint=False)
     trainer.save_model(os.path.join(training_args.output_dir, "models"))
     trainer.save_state()
+    if early_stop_callback is not None and trainer.is_world_process_zero():
+        summary = dict(patience=early_stop_callback.patience,
+                       min_delta=early_stop_callback.min_delta,
+                       stopped_epoch=early_stop_callback.stopped_epoch,
+                       history=early_stop_callback.history,
+                       monitor='Trainer epoch mean training loss (rounded to 4 decimals)',
+                       reference_rule='Update reference only after a decrease of at least min_delta',
+                       saved_model='Final model at stopping/completion; no best-model reload')
+        (Path(training_args.output_dir) / 'train_loss_early_stopping.json').write_text(
+            json.dumps(summary, indent=2) + '\n')
 
 
 if __name__ == "__main__":

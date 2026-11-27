@@ -12,18 +12,16 @@ set -euo pipefail
 # -------------------------------
 # Experiment names
 # -------------------------------
-model_name="${MODEL_NAME:-${EXPERIMENT_NAME:-A549_all_genes_cell_line_transfer_50epochs}}"
+model_name="${MODEL_NAME:-${EXPERIMENT_NAME:-A549_1000_genes_cell_line_transfer_3_epochs}}"
 
 # -------------------------------
 # Model and vocabulary paths
 # -------------------------------
-model_root="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc_new/cell_line_transfer/Crispr"
 # Keep the output filename and loaded checkpoint tied to the same experiment.
 # MODEL_PATH remains available for explicitly evaluating an individual
 # checkpoint directory (for example checkpoint-97).
-default_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc_new/cell_line_transfer/Crispr/A549_all_genes_cell_line_transfer_50epochs/models"
 
-pretrained_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc_new/cell_line_transfer/Crispr/A549_all_genes_cell_line_transfer_50epochs/models"
+pretrained_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc/cell_line_transfer_few_shot_1.9w/A549_1000_genes_cell_line_transfer_3_epochs/models"
 index2gene_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/label_vocab/cpg0021/index2gene_21611.pkl"
 index2esm2_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/ESM2_files/Index2ESM2_pert_features_with_nontargeting_19791.pkl"
 index2feature_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/feature_vocab/index2feature_vocabulary_7366.pkl"
@@ -32,9 +30,9 @@ index2feature_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_fil
 # Dataset and output paths
 # -------------------------------
 # These datasets match this task's preprocessing outputs.
-train_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/06_vc/cell_line_transfer/A549/hit"
-test_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/06_vc/cell_line_transfer/HeLa_DMEM/hit"
-output_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/06_virtual_cell/cell_line_transfer/Crispr/test_anndata/A549_all_genes_cell_line_transfer_50epochs"
+train_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_train_data/train_data"
+test_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_test_data/test_data"
+output_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/tutorials/06_vc/test_anndata/few_shot_1.9w/data/DesSCORT/shot_1000"
 
 prediction_filename="${PREDICTION_FILENAME:-${model_name}_pred_data.h5ad}"
 ground_truth_filename="${GROUND_TRUTH_FILENAME:-ground_truth.h5ad}"

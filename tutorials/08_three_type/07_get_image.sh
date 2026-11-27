@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# JUMP pilot: download five A549 DMSO control fields, with five channels per field.
+# Number montage figures in generation order; retain channel/merged asset names.
+# Keep manifests needed for later re-rendering; render checks use temporary storage.
+# JUMP pilot: up to 100 A549 sites per perturbation; fixed-range ImageJ Composite Max rendering.
 # Preview the selection first: bash /absolute/path/to/this_script.sh --dry-run
 set -euo pipefail
 PYTHON_BIN="${PYTHON_BIN:-/data/home/wangyongyan/miniconda3/envs/DeSCORT/bin/python}"
 script_path="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/08_three_type/07_get_image.py"
 
 # Edit the query arrays; set unused perturbation types to ().
-compound_queries=(DMSO)
-crispr_queries=()
+compound_queries=()
+crispr_queries=(HSP90AB1)
 orf_queries=()
 
 # Use absolute resource/cache paths. Reuse annotations, indexes, and image-location metadata without copying the 2 GB annotation table.
@@ -21,16 +23,20 @@ cell_line="A549"
 batch="2020_11_04_CPJUMP1"
 plate=""
 well=""
-timepoint=""
+timepoint="96"
 site=1
-# One site per well; select up to five distinct DMSO control wells.
-max_fields=5
-all_sites=false
+# Consider all sites; cap the TOTAL at 100 sites per compound/gene query across wells.
+# all_fields must stay false for max_fields to take effect.
+max_fields=100
+all_sites=true
 all_fields=false
 
-# Display settings: retain raw TIFFs; export five pseudocolor PNGs, an RGB composite PNG, and a channel montage PNG.
-low_percentile=1
-high_percentile=99.8
+# Fixed CPJUMP1 display: ch1 Mito Red 1078-10191; ch2 AGP Orange Hot 426-22225;
+# ch3 RNA Yellow 360-33716; ch4 ER Green 238-14272; ch5 DNA Cyan 238-20508.
+# Real ImageJ Composite Max; retain raw TIFFs and export five colored channels + merged/montage.
+imagej_cache_dir="$index_dir/imagej"
+java_bin="${JAVA_BIN:-java}"
+save_composite_tiff=false
 dpi=600
 sync_metadata=false
 rebuild_index=false
@@ -39,7 +45,7 @@ dry_run=false
 # Use the local HTTP proxy by default; set GET_IMAGE_USE_PROXY=false for direct access.
 # This only changes the script process and its children, not the parent shell.
 use_proxy="${GET_IMAGE_USE_PROXY:-true}"
-proxy_url="${GET_IMAGE_PROXY_URL:-http://127.0.0.1:17890}"
+proxy_url="${GET_IMAGE_PROXY_URL:-http://127.0.0.1:7890}"
 case "$use_proxy" in
     false) unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy ;;
     true)
@@ -57,8 +63,8 @@ args=(
     --output-dir "$output_dir"
     --site "$site"
     --max-fields "$max_fields"
-    --low-percentile "$low_percentile"
-    --high-percentile "$high_percentile"
+    --imagej-cache-dir "$imagej_cache_dir"
+    --java-bin "$java_bin"
     --dpi "$dpi"
 )
 if [[ -n "$cell_line" ]]; then args+=(--cell-line "$cell_line"); fi
@@ -66,6 +72,7 @@ if [[ -n "$batch" ]]; then args+=(--batch "$batch"); fi
 if [[ -n "$plate" ]]; then args+=(--plate "$plate"); fi
 if [[ -n "$well" ]]; then args+=(--well "$well"); fi
 if [[ -n "$timepoint" ]]; then args+=(--timepoint "$timepoint"); fi
+if [[ "$save_composite_tiff" == true ]]; then args+=(--save-composite-tiff); fi
 if [[ "$all_sites" == true ]]; then args+=(--all-sites); fi
 if [[ "$all_fields" == true ]]; then args+=(--all-fields); fi
 if [[ "$sync_metadata" == true ]]; then args+=(--sync-metadata); fi

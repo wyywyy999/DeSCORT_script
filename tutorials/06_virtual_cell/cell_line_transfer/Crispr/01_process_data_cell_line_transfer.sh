@@ -7,22 +7,30 @@ SOURCE_DATA_PATHS=(
     /fse/DC/CP_data/feature_data/20210422_6W_CP257/raw_data/well_level_new/normalization_clip_data
 )
 # A549 source:
-# /fse/DC/CP_data/feature_data/20200805_A549_WG_Screen/raw_data/well_level_new/normalization_clip_data
+#
+# SOURCE_DATA_PATHS=(
+#     /fse/DC/CP_data/feature_data/20200805_A549_WG_Screen/raw_data/well_level_new/normalization_clip_data
+# )
 
-train_output_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/outputs/06_virtual_cell_cell_line_transfer_Crispr/train_output_dir"
-train_save_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/outputs/06_virtual_cell_cell_line_transfer_Crispr/train_save_dir"
+# Temporary shards and merged data must be separate sibling directories.
+train_output_dir="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_train_data/train_data_tmp"
+train_save_dir="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_train_data/train_data"
+test_output_dir="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_test_data/test_data_tmp"
+test_save_dir="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_test_data/test_data"
 
 gene2index_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/ESM2_files/gene2index_21611.pkl"
 esm2_dict_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/ESM2_files/ESM2_pert_features_with_nontargeting.pkl"
 feature2index_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/feature_vocab/feature2index_vocabulary_7366.pkl"
 need_feature_list_pkl="/fse/home/wangyongyan/Project/CellPainting/Final_well_level_new_LLM/common_files/04_new_data_generation/intersection_columns_1107.pkl"
 
-# Empty: process all mapped genes with ESM2, without a train/test gene split.
-# Set a pickle path only when an explicit gene subset is needed.
-train_gene_list_pkl=""
+# Train/test use the same CP257 source, split by the two gene lists.
+train_gene_list_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/06_vc/random_gene_list/few_shot_1.9w/gene_1000_train.pkl"
+test_gene_list_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/06_vc/random_gene_list/few_shot_1.9w/gene_1000_test.pkl"
 key_gene_column=Metadata_Foci_Barcode_MatchedTo_GeneCode
 control_key_word=nontargeting
 train_data_names=(CP257A CP257B CP257D CP257F CP257H)
+test_data_names=("${train_data_names[@]}")
+# train_data_names=()
 # Use train_data_names=() to select every parquet file under SOURCE_DATA_PATHS.
 
 nproc="${NPROC:-1}"
@@ -33,6 +41,9 @@ DATAPARAMS=(
     --source_data_paths "${SOURCE_DATA_PATHS[@]}"
     --train_output_dir "$train_output_dir"
     --train_save_dir "$train_save_dir"
+    --test_output_dir "$test_output_dir"
+    --test_save_dir "$test_save_dir"
+    --test_gene_list_pkl "$test_gene_list_pkl"
     --gene2index_pkl "$gene2index_pkl"
     --esm2_dict_pkl "$esm2_dict_pkl"
     --feature2index_pkl "$feature2index_pkl"
@@ -48,5 +59,8 @@ if [[ -n "$train_gene_list_pkl" ]]; then
 fi
 if ((${#train_data_names[@]})); then
     DATAPARAMS+=(--train_data_names "${train_data_names[@]}")
+fi
+if ((${#test_data_names[@]})); then
+    DATAPARAMS+=(--test_data_names "${test_data_names[@]}")
 fi
 python "$SCRIPT" "${DATAPARAMS[@]}" "$@"

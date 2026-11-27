@@ -28,12 +28,6 @@ and model checkpoints must be prepared separately as described in each tutorial.
    06 Virtual cells <_generated/tutorials/06_virtual_cell/README>
    07 Biological analysis <_generated/tutorials/07_biological/README>
    08 Perturbation types <_generated/tutorials/08_three_type/README>
-   09 Paper figures <_generated/tutorials/09_paper_plot_code/README>
-
-.. toctree::
-   :hidden:
-
-   _generated/tutorials/07_biological/OUTPUT_FILES
 
 Search
 ======

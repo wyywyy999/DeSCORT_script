@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from .output import compact_json, figure_stem, qa_directory
+from .plot_style import apply_black_plot_style
 
 PROJECT = Path(__file__).resolve().parents[3]
 _ORIGINAL = PROJECT.parents[1] if len(PROJECT.parents) > 1 else PROJECT
@@ -43,9 +45,8 @@ def input_defaults():
     )
 
 
-def save_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, default=str) + '\n')
+def save_json(path, value, *, required=False):
+    compact_json(path, value, required=required)
 
 
 def get_files(folder, plates):
@@ -126,11 +127,13 @@ def aggregate(files, features, args):
 
 
 def export(fig, stem, dpi, comparable=False, formats=('png', 'pdf', 'svg')):
+    apply_black_plot_style(fig)
     if comparable:
         from .audit_panel_alignment import require_matplotlib_panel_alignment
         fig.canvas.draw()
-        require_matplotlib_panel_alignment(fig, json_out=str(stem)+'.alignment.json',
+        require_matplotlib_panel_alignment(fig, json_out=str(qa_directory()/Path(stem).name)+'.alignment.json',
                                           require_panel_labels=False, strict=True)
+    stem = figure_stem(stem)
     for fmt in dict.fromkeys(formats):
         fig.savefig(str(stem)+'.'+fmt, dpi=dpi, bbox_inches='tight', facecolor='white')
     plt.close(fig)

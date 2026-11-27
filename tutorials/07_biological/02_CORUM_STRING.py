@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the corum_string workflow using functions from descort.biological."""
+"""Run CORUM/STRING analysis and export Figure 1 (CORUM) and Figure 2 (STRING)."""
 
 # Support both an installed package and direct execution from this checkout.
 from pathlib import Path as _Path
@@ -31,7 +31,15 @@ from descort.biological.corum_string import (
 )
 
 
+from descort.biological.output import clean_analysis_outputs, set_output_root
+
+
+from descort.biological.plot_style import configure_black_text_axes
+
+
+@clean_analysis_outputs
 def main():
+    configure_black_text_axes()
     args=parser().parse_args()
     if not 0<args.pca_variance<1 or not 0<=args.corum_min_coverage<=1:raise ValueError('Invalid PCA/coverage fraction')
     if not 0<=args.string_low_score<args.string_high_score<=1000:raise ValueError('Invalid STRING score thresholds')
@@ -40,6 +48,7 @@ def main():
         for path in [args.corum_file,args.string_file]:
             if not path.is_file():raise FileNotFoundError(f'Required input missing: {path}')
     args.output_dir=args.output_dir.resolve();args.output_dir.mkdir(parents=True,exist_ok=True)
+    set_output_root(args.output_dir)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s | %(levelname)s | %(message)s',handlers=[logging.StreamHandler(),logging.FileHandler(args.output_dir/f'{args.stage}.log')])
     logging.getLogger('fontTools').setLevel(logging.WARNING)
     plt.rcParams.update({'font.family':'sans-serif','font.sans-serif':['DejaVu Sans'],'font.size':8,'axes.labelsize':9,'axes.linewidth':.7,'axes.spines.top':False,'axes.spines.right':False,'pdf.fonttype':42,'svg.fonttype':'none'})

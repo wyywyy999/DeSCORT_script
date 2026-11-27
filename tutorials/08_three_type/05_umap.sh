@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Run: bash /fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/08_three_type/06_umap.sh
+# Figure checks use temporary storage; optional JSON snapshots are omitted.
+# Sequential figure names are listed in figure_index.csv.
+# Run: bash /fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/08_three_type/05_umap.sh
 # Run one input only: UMAP_INPUT_MODE=model (or original) bash /absolute/path/to/this_script.sh
 set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-/data/home/wangyongyan/miniconda3/envs/DeSCORT/bin/python}"
-script_path="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/08_three_type/05_umap.py"
+script_path="$SCRIPT_DIR/05_umap.py"
 
 # Input mode: model / original / both. Analyze all Parquet files for each modality in the input directories.
 input_mode="${UMAP_INPUT_MODE:-both}"
@@ -13,7 +16,7 @@ original_compound_dir="/fse/DC/CP_data/feature_data/cpg000_jump_pilot/raw_data_b
 original_crispr_dir="/fse/DC/CP_data/feature_data/cpg000_jump_pilot/raw_data_bulk_download/A549/Crispr/raw_data/normalization_clip_data"
 original_orf_dir="/fse/DC/CP_data/feature_data/cpg000_jump_pilot/raw_data_bulk_download/A549/Orf/raw_data/normalization_clip_data"
 original_feature_list="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/feature_intersection_union/cpg0000_three_type/vocab_union_feature_3344.pkl"
-output_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/tutorials/08_three_type/06_umap/outputs/A549_150epochs"
+output_dir="$SCRIPT_DIR/result/05_umap/A549_150epochs"
 
 # native uses all selected input dimensions; pca95 fits PCA independently on all aggregated profiles for each input.
 representation="pca95"

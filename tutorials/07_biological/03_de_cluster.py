@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the de_cluster workflow using functions from descort.biological."""
+"""Run de_cluster; Figure 12 compares database means as paired vertical lollipops."""
 
 # Support both an installed package and direct execution from this checkout.
 from pathlib import Path as _Path
@@ -12,13 +12,13 @@ from pathlib import Path
 import sys
 
 
-import json
 import numpy as np
 import pandas as pd
 from threadpoolctl import threadpool_limits
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from descort.biological import de_cluster as analysis
+from descort.biological.output import clean_analysis_outputs
 from descort.biological.de_cluster import (
     all_pair_mean,
     argument_parser,
@@ -58,7 +58,11 @@ from descort.biological.de_cluster import (
 )
 
 
+from descort.biological.plot_style import configure_black_text_axes
+
+
 def main() -> None:
+    configure_black_text_axes()
     print('1/10 Loading and aggregating profiles ...', flush=True)
     model_df, original_df, provenance = load_profiles()
     genes = model_df.index.to_numpy(dtype=str)
@@ -89,9 +93,7 @@ def main() -> None:
 
     print('4/10 Loading CORUM, STRING, GO and KEGG ...', flush=True)
     pair_sets, records, resource_summary = load_biological_resources(genes)
-    (analysis.RESULTS / 'biological_resource_summary.json').write_text(
-        json.dumps(resource_summary, ensure_ascii=False, indent=2), encoding='utf-8'
-    )
+    analysis.shared_io.save_json(analysis.RESULTS / 'biological_resource_summary.json', resource_summary)
 
     print('5/10 Comparing representations against biological pairs and random labels ...', flush=True)
     pair_support = evaluate_pair_support(
@@ -165,8 +167,7 @@ def main() -> None:
         enrichment_model, differential, model_z, original_z, genes,
         pair_sets, model_labels,
     )
-    (analysis.RESULTS / 'case_selection_config.json').write_text(
-        json.dumps({
+    analysis.shared_io.save_json(analysis.RESULTS / 'case_selection_config.json', {
             'selection_metric': analysis.CASE_SELECTION_METRIC,
             'top_n': analysis.CASE_SELECTION_TOP_N,
             'minimum_case_overlap': analysis.CASE_SELECTION_MIN_OVERLAP,
@@ -175,8 +176,7 @@ def main() -> None:
             'one_case_per_cluster': analysis.CASE_SELECTION_ONE_PER_CLUSTER,
             'string_threshold': analysis.STRING_THRESHOLD,
             'selection_scope': 'DeSCORT enrichment plus within-cluster STRING400 edges',
-        }, ensure_ascii=False, indent=2), encoding='utf-8'
-    )
+        })
     cases.to_csv(analysis.RESULTS / 'cluster_case_studies.csv', index=False)
     case_pairs.to_csv(analysis.RESULTS / 'cluster_case_gene_pairs.csv', index=False)
     cluster_biological_distances = build_cluster_biological_distance_table(
@@ -196,7 +196,7 @@ def main() -> None:
         model_z, original_z, genes
     )
     selected_pathways.to_csv(
-        analysis.RESULTS / 'figure8_selected_pathway_comparison.csv', index=False
+        analysis.RESULTS / 'selected_pathway_comparison.csv', index=False
     )
 
     print('9/10 Building queryable neighbour database ...', flush=True)
@@ -288,11 +288,10 @@ def main() -> None:
         'query_example_gene': example_gene,
         'query_genes': queried_genes,
     }
-    (analysis.RESULTS / 'analysis_summary.json').write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8'
-    )
+    analysis.shared_io.save_json(analysis.RESULTS / 'analysis_summary.json', summary)
     print('Completed:', analysis.OUT)
 
+@clean_analysis_outputs
 def cli():
     args=argument_parser().parse_args()
     configure(args)

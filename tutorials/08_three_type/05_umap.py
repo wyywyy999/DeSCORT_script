@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Cross-modality profiles, cosine rankings and UMAP for model and/or original data.
 
-Configure inputs and analysis parameters in 06_umap.sh. Each input is analyzed
+Configure inputs and analysis parameters in 05_umap.sh (A549, 150 epochs;
+output: result/05_umap/A549_150epochs). Each input is analyzed
 independently; model and original UMAP coordinate systems are not aligned.
 """
 
 # Support direct execution from this checkout, independently of the working directory.
 from pathlib import Path as _Path
 import sys as _sys
-_SOURCE = _Path("/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/src")
+_SOURCE = _Path(__file__).resolve().parents[2] / 'src'
 if str(_SOURCE) not in _sys.path:
     _sys.path.insert(0, str(_SOURCE))
 
@@ -34,6 +35,10 @@ from descort.multimodality.umap import (
 )
 
 
+from descort.multimodality.output import clean_analysis_outputs, compact_json, set_output_root
+
+
+@clean_analysis_outputs
 def main():
     args = parse_args()
     if not args.dry_run:
@@ -70,8 +75,9 @@ def main():
         return
     compare_results(completed, args)
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    set_output_root(args.output_dir)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    (args.output_dir / 'run_config.json').write_text(json.dumps(settings, indent=2))
+    compact_json(args.output_dir / 'run_parameters.json', settings)
     print(f'Finished: {args.output_dir}', flush=True)
 
 

@@ -22,8 +22,6 @@ from . import utils as io
 from .utils import PROJECT, WORKSPACE, TUTORIAL_DIR, RESOURCE_ROOT
 HERE = TUTORIAL_DIR
 LOG=logging.getLogger('corum_string')
-COLORS={'LayerNorm':'#3568B0','Original':'#C94F4F'}
-DISPLAY={'LayerNorm':'DeSCORT + LayerNorm','Original':'Original morphology'}
 STRING_LABELS=['0.0–0.2','0.2–0.4','0.4–0.6','0.6–0.8','0.8–1.0']
 
 
@@ -223,13 +221,22 @@ def export(fig,folder,stem,args):
 def similarity_plot_style():
     """Shared Arial typography for the CORUM and STRING similarity figures."""
     from matplotlib import font_manager
-    font_dir = PROJECT/'tutorials/09_paper_plot_code/code/fonts/arial'
-    for font in sorted(font_dir.glob('*.TTF')):
-        font_manager.fontManager.addfont(str(font))
-    font_manager.findfont('Arial', fallback_to_default=False)
+    font_dirs = [PROJECT/'tutorials/09_paper_plot_code/fonts/arial',
+                 PROJECT/'tutorials/09_paper_plot_code/code/fonts/arial']
+    for font_dir in font_dirs:
+        if font_dir.is_dir():
+            for font in sorted(font_dir.iterdir()):
+                if font.suffix.lower() in {'.ttf', '.otf'}:
+                    font_manager.fontManager.addfont(str(font))
+    try:
+        font_manager.findfont('Arial', fallback_to_default=False)
+        family = 'Arial'
+    except ValueError:
+        family = 'DejaVu Sans'
+        LOG.warning('Arial unavailable; using bundled DejaVu Sans for similarity figures')
     return {
-        'font.family': 'Arial',
-        'font.sans-serif': ['Arial'],
+        'font.family': family,
+        'font.sans-serif': [family, 'DejaVu Sans'],
         'font.size': 12, 'axes.labelsize': 13, 'axes.titlesize': 16,
         'xtick.labelsize': 11, 'ytick.labelsize': 11,
         'legend.fontsize': 12, 'axes.linewidth': 1.2,
@@ -333,34 +340,16 @@ def plot_string_similarity_line(string, args, folder):
 
 
 def plot_results(corum,string,bins,evrs,args,folder):
-    selection='hit' if args.gene_selection_mode=='hit_list' else 'all common genes'
-    title=f'{args.dataset_name} ({selection} → PCA)'
+    """Export only CORUM (Figure 1) and STRING (Figure 2).
+
+    Keep bins/evrs arguments for existing cached-result redraw callers.
+    """
     plot_corum_distribution(corum, args, folder)
-    # Fixed confidence bins make subtraction visible on the similarity axis.
-    sf=string.copy();sf['model']=sf.representation.map(DISPLAY)
-    palette={DISPLAY[k]:COLORS[k] for k in COLORS}
-    fig,ax=plt.subplots(figsize=(8.2,4.8))
-    sns.boxenplot(data=sf,x='confidence_interval',y='background_corrected_similarity',hue='model',order=STRING_LABELS,
-                  hue_order=list(DISPLAY.values()),palette=palette,showfliers=False,linewidth=.65,ax=ax)
-    ax.axhline(0,color='.35',linestyle=':',lw=.8)
-    ax.set(xlabel='STRING confidence interval (combined score / 1000)',ylabel='Cosine similarity − non-STRING background mean',title=f'{title}: STRING confidence vs corrected similarity')
-    ax.legend(title=None,frameon=False,loc='upper center',bbox_to_anchor=(.5,-.17),ncol=2)
-    fig.tight_layout();export(fig,folder,'STRING_confidence_background_corrected',args)
-    # Subtracting a representation-wide constant cannot change these quantile ranks.
-    fig,ax=plt.subplots(figsize=(8.2,4.5))
-    sns.boxenplot(data=sf,x='similarity_bin',y='combined_score',hue='model',order=[1,2,3,4,5],
-                  hue_order=list(DISPLAY.values()),palette=palette,showfliers=False,linewidth=.65,ax=ax)
-    ax.set(xticks=range(5),xticklabels=['Q1','Q2','Q3','Q4','Q5'],ylim=(0,1000),xlabel='Corrected-similarity quantile (low → high)',ylabel='STRING combined score',title=f'{title}: STRING score by similarity quantile')
-    ax.legend(title=None,frameon=False,loc='upper center',bbox_to_anchor=(.5,-.17),ncol=2)
-    fig.tight_layout();export(fig,folder,'STRING_similarity_quantiles_boxen',args)
     plot_string_similarity_line(string, args, folder)
-    fig,ax=plt.subplots(figsize=(5.8,4))
-    for rep in COLORS:ax.plot(range(1,len(evrs[rep])+1),np.cumsum(evrs[rep])*100,color=COLORS[rep],lw=2,label=DISPLAY[rep])
-    ax.set(xlabel='Number of principal components',ylabel='Cumulative explained variance (%)',title=f'{title}: PCA explained variance')
-    ax.legend(frameon=False);fig.tight_layout();export(fig,folder,'PCA_explained_variance',args)
 
 
 def paired_changes(metrics,corum,string,args,result,folder):
+    """Save paired numerical comparisons without exporting additional figures."""
     summary={}
     for name,frame,keys in [('CORUM',corum,['gene1','gene2']),('STRING',string,['protein1','protein2'])]:
         model=frame[frame.representation=='LayerNorm'].copy();original=frame[frame.representation=='Original'].copy()
@@ -372,17 +361,9 @@ def paired_changes(metrics,corum,string,args,result,folder):
         out.to_csv(result/f'{name}_paired_model_minus_original.csv',index=False)
         values=out.corrected_model_minus_original
         summary[name+'_corrected_mean_change']=float(values.mean());summary[name+'_pairs_improved_fraction']=float((values>0).mean())
-        fig,ax=plt.subplots(figsize=(7,4.2))
-        if name=='CORUM':
-            sns.histplot(values,bins=70,kde=True,stat='percent',color=COLORS['LayerNorm'],alpha=.45,ax=ax)
-            ax.axvline(0,color='.35',linestyle=':');ax.axvline(values.mean(),color=COLORS['LayerNorm'],linestyle='--',label=f'Mean {values.mean():.3f}')
-            ax.set(xlabel='Corrected CORUM similarity: model − original',ylabel='Pair frequency (%)',title=f'{args.dataset_name}: paired CORUM change');ax.legend(frameon=False)
-        else:
+        if name=='STRING':
             stats=out.groupby('similarity_bin').corrected_model_minus_original.agg(count='size',mean='mean',median='median').reset_index()
             stats.to_csv(result/'STRING_paired_change_by_model_quantile.csv',index=False)
-            ax.plot(stats.similarity_bin,stats['mean'],color=COLORS['LayerNorm'],marker='o');ax.axhline(0,color='.35',linestyle=':')
-            ax.set(xticks=range(1,6),xticklabels=['Q1','Q2','Q3','Q4','Q5'],xlabel='Model corrected-similarity quantile (low → high)',ylabel='Mean corrected similarity change',title=f'{args.dataset_name}: paired STRING change')
-        fig.tight_layout();export(fig,folder,f'{name}_paired_model_minus_original',args)
     by=metrics.set_index('representation')
     for name,col in [('CORUM_AUROC','corum_AUROC'),('CORUM_delta','corum_delta'),('STRING_rho','string_spearman_rho'),('STRING_AUROC','string_high_vs_low_AUROC')]:
         summary[name+'_model_minus_original']=float(by.loc['LayerNorm',col]-by.loc['Original',col])

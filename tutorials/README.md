@@ -21,4 +21,3 @@ Existing task-specific Bash scripts retain editable experiment parameters and ma
 | 06 | [Virtual cells](06_virtual_cell/README.md) |
 | 07 | [Biological interpretation](07_biological/README.md) |
 | 08 | [Cross-perturbation types](08_three_type/README.md) |
-| 09 | [Paper figures](09_paper_plot_code/README.md) |

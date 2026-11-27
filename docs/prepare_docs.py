@@ -49,7 +49,6 @@ def sphinx_image(match, source):
 def prepare():
     sources = {ROOT / "README.md", ROOT / "tutorials/README.md"}
     sources.update((ROOT / "tutorials").glob("*/README.md"))
-    sources.add(ROOT / "tutorials/07_biological/OUTPUT_FILES.md")
     sources.update(ROOT / "docs" / name for name in GUIDES)
     sources = {p.resolve() for p in sources if p.is_file()}
     if DEST.exists():

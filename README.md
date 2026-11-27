@@ -62,13 +62,13 @@ python -m pip install deepspeed==0.18.0
 
 #### Option 1 — Install from a package index (currently TestPyPI)
 
-`descort==0.1.7` is published on **TestPyPI**, not the production PyPI index. The command below makes TestPyPI and PyPI available to pip for package and dependency resolution.
+`descort==0.1.8` is published on **TestPyPI**, not the production PyPI index. The command below makes TestPyPI and PyPI available to pip for package and dependency resolution.
 
 ```bash
 python -m pip install \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  descort==0.1.7
+  descort==0.1.8
 ```
 
 #### Option 2 — Clone and install from GitHub
@@ -81,7 +81,7 @@ cd DeSCORT_script
 python -m pip install .
 ```
 
-Version 0.1.7 installs training, preprocessing, virtual-cell, and downstream-analysis dependencies by default; no dependency extras are required. If the repository is private, authenticate with a GitHub account that has access before cloning.
+Version 0.1.8 installs training, preprocessing, virtual-cell, and downstream-analysis dependencies by default; no dependency extras are required. If the repository is private, authenticate with a GitHub account that has access before cloning.
 
 ### Step 5 — Verify installation
 
@@ -95,6 +95,24 @@ python -m pip show descort
 Run `ds_report` separately to inspect the DeepSpeed environment. Prepare task-specific backends such as R, scIB, and DESC/TensorFlow for batch correction as needed; see the [installation guide](docs/installation.md).
 
 `environments/environment.yml` and `environments/requirement.txt` record the full environment from the original server, including additional tools and known version-constraint conflicts. Neither is a required step for the installation methods above, which use the dependencies declared by this project.
+
+## Model weights
+
+Pretrained and fine-tuned model weights are available in the [DeSCORT Model Weight repository on Hugging Face](https://huggingface.co/datasets/YONGYANWANG/DeSCORT_Model_Weight).
+
+| Directory | Model weights |
+|---|---|
+| [foundation](https://huggingface.co/datasets/YONGYANWANG/DeSCORT_Model_Weight/tree/main/foundation) | DeSCORT pretrained foundation model weights. |
+| [Crispr_vc_18570](https://huggingface.co/datasets/YONGYANWANG/DeSCORT_Model_Weight/tree/main/Crispr_vc_18570) | Model weights fine-tuned for CRISPR perturbation modeling involving 18,570 genes in the virtual-cell task. |
+
+Each directory contains `model.safetensors`, `config.json`, and `training_args.bin`. Download both model directories with:
+
+```bash
+python -m pip install -U huggingface_hub
+hf download YONGYANWANG/DeSCORT_Model_Weight --repo-type dataset --local-dir ./DeSCORT_Model_Weight
+```
+
+Use `./DeSCORT_Model_Weight/foundation` or `./DeSCORT_Model_Weight/Crispr_vc_18570` as the local model path in the corresponding tutorial. Loading and inference require the matching DeSCORT implementation, input feature mapping, and preprocessing pipeline.
 
 ## Documentation
 
@@ -114,6 +132,5 @@ For installation instructions and step-by-step tutorials, see the [DeSCORT docum
 | Virtual cells | [06_virtual_cell](tutorials/06_virtual_cell/README.md) | Control profiles, perturbation vectors → predicted perturbed morphology |
 | Biological analysis | [07_biological](tutorials/07_biological/README.md) | Morphological representations, annotations → pathways, clustering, and enrichment analysis |
 | Cross-perturbation types | [08_three_type](tutorials/08_three_type/README.md) | CRISPR / Compound / ORF → shared-representation analysis |
-| Paper figures | [09_paper_plot_code](tutorials/09_paper_plot_code/README.md) | Existing result tables → paper figures |
 
 Configure paths inside the download scripts and run them directly. The preprocessing tutorial has five steps; launch its Bash scripts from `tutorials/01_preprocess_data`. See each task README for its entry points and parameters, and the [tutorial overview](tutorials/README.md) for the complete workflow.

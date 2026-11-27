@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Run from this script's directory. Extra CLI arguments override the defaults below.
+# Run from any working directory. Extra CLI arguments override the defaults below.
 set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-/data/home/wangyongyan/miniconda3/envs/DeSCORT/bin/python}"
 
 # ============================================================================
 # Data input and output paths: edit the explicit paths below.
@@ -39,13 +41,16 @@ CORUM_FILE="/fse/home/wangyongyan/Project/CellPainting/LLLM/common_files/CORUM_h
 STRING_FILE="/fse/home/wangyongyan/Project/CellPainting/LLLM/common_files/STRING_data.csv"
 
 # Combined direct-label UMAPs are also generated for model and original.
-# Figure 7 only: bash 01_umap_analysis.sh --stage query --query-gene PSMA1 ATP6V0C
+# Figure 7 only: bash 01_umap_analysis.sh --stage query --query-gene B4GALT1 VPS18
 # Replot cached results only: bash 01_umap_analysis.sh --stage combined-plot
 # Override the notebook pathway list with --selected-pathways-json /absolute/path/list.json
-# Defaults match the current notebook values, including percentile 100 (all valid pathways).
+# Require >=5 shared hit genes and significant ORA (BH-adjusted P < 0.05).
+# BH tests every term within each database before applying the overlap-count filter.
 PARAMS=(
-    # Optional: uncomment to enable figure 7. Omitted: no neighbor figures.
-    --query-gene PSMA1 ATP6V0C
+    # One random common valid hit gene per pathway, sampled with numpy default_rng(42).
+    # GLYCOSYLATION: B4GALT1; PROCESS_UTILIZING_AUTOPHAGIC_MECHANISM: VPS18.
+    # See 01_umap_analysis_query_selection.json for candidates and sampling details.
+    --query-gene B4GALT1 VPS18
     --query-top-n 20
     --pca-variance 0.95
     --umap-n-neighbors 10
@@ -53,13 +58,14 @@ PARAMS=(
     --umap-metric cosine
     --distance-metric cosine
     --min-go-kegg-genes 5
-    --max-go-kegg-genes 200
+    --enrichment-fdr 0.05
+    --max-go-kegg-genes 0  # No upper limit on overlapping genes per GO/KEGG term.
     # ANNOTATED renders all valid pathways; these two limits apply only to other databases.
     --max-pathway-plots 0
-    --pathway-plot-fraction 0.3
-    --min-annotated-genes 2
+    --pathway-plot-fraction 0.05
+    --min-annotated-genes 5
     --compact-percentile 100
-    --top-fraction 0.30
+    --top-fraction 1.0 # Compare all strictly matched eligible pathways.
     --top-rank-by model_distance
     --exclude-databases ANNOTATED
     --model-feature-prefix emb_
@@ -84,7 +90,7 @@ export NUMBA_CACHE_DIR="/tmp/descort_umap_numba_1021"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
-exec python -u "01_umap_analysis.py" \
+exec "$PYTHON_BIN" -u "$SCRIPT_DIR/01_umap_analysis.py" \
     --model-input "$MODEL_INPUT" \
     --original-input "$ORIGINAL_INPUT" \
     --output-dir "$OUTPUT_DIR" \

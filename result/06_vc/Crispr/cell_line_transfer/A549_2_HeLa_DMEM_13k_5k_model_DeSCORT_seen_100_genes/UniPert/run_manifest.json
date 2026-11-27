@@ -1,0 +1,100 @@
+{
+  "prediction_path": "/fse/home/wangyongyan/Project/CellPainting/DeSCORT/tutorials/06_vc/test_anndata/Unipert/cell_line_transfer/HeLa_DMEM/epoch_3/100_gene/pred_data.h5ad",
+  "ground_truth_path": "/fse/home/wangyongyan/Project/CellPainting/DeSCORT/tutorials/06_vc/test_anndata/Unipert/cell_line_transfer/HeLa_DMEM/epoch_3/100_gene/ground_truth.h5ad",
+  "prediction_layer": null,
+  "ground_truth_layer": null,
+  "pert_col": "Perturb_Gene",
+  "control": "non-targeting",
+  "fdr_scope": "per_pert",
+  "dedup_controls": true,
+  "strict_alignment": true,
+  "copy_truth_controls": false,
+  "n_perturbations": 12808,
+  "n_features": 1106,
+  "real_shape": [
+    1246795,
+    1106
+  ],
+  "pred_shape": [
+    1246795,
+    1106
+  ],
+  "counts": {
+    "real": {
+      "control_before": 1233175,
+      "control_after": 13620,
+      "perturbation_rows": 1233175
+    },
+    "pred": {
+      "control_before": 1233175,
+      "control_after": 13620,
+      "perturbation_rows": 1233175
+    }
+  },
+  "real_de": {
+    "fingerprint": "c4092bee65e35927b5e85c1ffb63e338c6b80d4d2f836dd571f43cd868dceb23",
+    "settings": {
+      "shape": [
+        1246795,
+        1106
+      ],
+      "dtype": "<f4",
+      "pert_col": "Perturb_Gene",
+      "control": "non-targeting",
+      "fdr_scope": "per_pert",
+      "algorithm_sha256": "c6af7350747fa3ead1af409d5897ef1d366df3a30487b7e3d04cba4f3e83b486",
+      "metric_source_sha256": "6e303338f3ec857be5a4975f809123950d08a9605717bcf0e5128f25945940c4"
+    },
+    "validation": {
+      "scipy_checks": 100,
+      "max_p_absolute_error": 0.0,
+      "n_comparisons": 14165648,
+      "passed": true
+    },
+    "cache_hit": false,
+    "cache_path": "/fse/home/wangyongyan/Project/CellPainting/DeSCORT/tutorials/06_vc/result/few_shot/A549_to_HeLa_DMEM/epoch_3/100_gene/UniPert/de_cache/de_c4092bee65e35927b5e85c1ffb63e338c6b80d4d2f836dd571f43cd868dceb23.parquet"
+  },
+  "pred_de": {
+    "fingerprint": "f4a0a22ea0955a5c651c6f80ab87056eb280e9023bcbdf0527e9fdf288427160",
+    "settings": {
+      "shape": [
+        1246795,
+        1106
+      ],
+      "dtype": "<f4",
+      "pert_col": "Perturb_Gene",
+      "control": "non-targeting",
+      "fdr_scope": "per_pert",
+      "algorithm_sha256": "c6af7350747fa3ead1af409d5897ef1d366df3a30487b7e3d04cba4f3e83b486",
+      "metric_source_sha256": "6e303338f3ec857be5a4975f809123950d08a9605717bcf0e5128f25945940c4"
+    },
+    "validation": {
+      "scipy_checks": 100,
+      "max_p_absolute_error": 0.0,
+      "n_comparisons": 14165648,
+      "passed": true
+    },
+    "cache_hit": false,
+    "cache_path": "/fse/home/wangyongyan/Project/CellPainting/DeSCORT/tutorials/06_vc/result/few_shot/A549_to_HeLa_DMEM/epoch_3/100_gene/UniPert/de_cache/de_f4a0a22ea0955a5c651c6f80ab87056eb280e9023bcbdf0527e9fdf288427160.parquet"
+  },
+  "synthetic_validation": {
+    "checks": 20,
+    "max_p_absolute_error": 0.0
+  },
+  "timing_seconds": {
+    "preprocessing": 46.013399416580796,
+    "de_and_fingerprints": 440.35308756120503,
+    "metrics": 204.99383938219398,
+    "total": 696.7147884154692
+  },
+  "valid_metric_gene_counts": {
+    "pds_cosine": 12808,
+    "mse": 12808,
+    "expr_mse_unbiased_capped_norm": 12808,
+    "de_wilcoxon_direction_fidelity_yield_raw": 12808,
+    "de_wilcoxon_direction_reach_raw": 12794,
+    "de_wilcoxon_sig_jaccard": 12808,
+    "de_wilcoxon_lfc_nmae": 12639
+  },
+  "metric_source": "/fse/home/wangyongyan/Project/CellPainting/DeSCORT/src/descort/vc/inference.py"
+}

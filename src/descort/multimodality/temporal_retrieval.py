@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A549 chemical-gene ranking, MRR/Hit@K summaries and publication figures.
+"""Chemical-gene ranking, MRR/Hit@K summaries and publication figures.
 
 Self-contained merge of 05_rank_chemical_gene_cases.py and
 report_20261028/01_plot_overall_retrieval.py. No imports from either script.
@@ -16,6 +16,7 @@ import warnings
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
+from .output import compact_json, figure_stem, qa_directory
 
 import numpy as np
 import pandas as pd
@@ -191,7 +192,73 @@ def mark_candidates(frame, args):
     return frame
 
 
-def save_tables(all_pairs, queries, output):
+def load_compound_smiles(path):
+    """Read pilot structures keyed by exact Broad Sample ID, never by drug name."""
+    path = Path(path)
+    frame = pd.read_csv(path, sep="\t" if path.suffix.lower() == ".tsv" else ",",
+                        dtype=str, keep_default_na=False)
+    required = {"broad_sample", "smiles", "InChIKey"}
+    if not required.issubset(frame.columns):
+        raise ValueError(f"Compound metadata needs {sorted(required)}: {path}")
+    frame = frame.loc[frame.broad_sample.str.strip().ne(""),
+                      ["broad_sample", "smiles", "InChIKey"]].copy()
+    frame = frame.apply(lambda column: column.str.strip()).drop_duplicates()
+    if frame.broad_sample.duplicated().any():
+        raise ValueError(f"Conflicting structures for one Broad Sample ID: {path}")
+    if frame.smiles.eq("").any() or frame.InChIKey.eq("").any():
+        raise ValueError(f"Missing compound structure annotation: {path}")
+    return frame.rename(columns={"broad_sample": "compound_id", "smiles": "SMILES"})
+
+
+def attach_compound_smiles(frame, structures):
+    """Add structures without changing row order, multiplicity or existing values."""
+    missing = set(frame.compound_id).difference(structures.compound_id)
+    if missing:
+        raise ValueError(f"Missing exact Broad Sample structure IDs: {sorted(missing)}")
+    result = frame.copy()
+    indexed = structures.set_index("compound_id")
+    for column in ["SMILES", "InChIKey"]:
+        values = frame.compound_id.map(indexed[column])
+        if column in result:
+            current = result[column].fillna("").astype(str)
+            if (current.ne("") & current.ne(values)).any():
+                raise ValueError(f"Existing {column} disagrees with exact-ID metadata")
+            result[column] = values
+        else:
+            result[column] = values
+    columns = [column for column in result if column not in ["SMILES", "InChIKey"]]
+    return result[columns + ["SMILES", "InChIKey"]]
+
+
+def format_candidate_export(frame):
+    """Name the retrieved gene explicitly and put structure fields last."""
+    if "gene" in frame and "predicted_gene" in frame:
+        raise ValueError("Candidate table contains both gene and predicted_gene")
+    result = frame.rename(columns={"gene": "predicted_gene"})
+    structures = [column for column in ["SMILES", "InChIKey"] if column in result]
+    return result[[column for column in result if column not in structures] + structures]
+
+
+def save_tables(all_pairs, queries, output, compound_structures, candidate_args=None):
+    from .candidate_filtering import filter_candidate_rows, mean_candidates, PAIR_KEYS
+    from types import SimpleNamespace
+    if candidate_args is None:
+        candidate_args = SimpleNamespace(descort_top_k=5, original_worse_than=20,
+            minimum_rank_gain=20, minimum_time_combinations=3, time_count_mode='at-least')
+    minimum = getattr(candidate_args, 'minimum_time_combinations', 3)
+    mode = getattr(candidate_args, 'time_count_mode', 'at-least')
+    # Preserve rank-only evidence separately from the final stability-qualified rule.
+    if 'passes_rank_rule' not in all_pairs:
+        all_pairs['passes_rank_rule'] = all_pairs.passes_exploratory_rule
+    rank_candidates = attach_compound_smiles(
+        all_pairs.loc[all_pairs.passes_rank_rule], compound_structures)
+    retained, _ = filter_candidate_rows(format_candidate_export(rank_candidates),
+        candidate_args.descort_top_k, candidate_args.original_worse_than,
+        candidate_args.minimum_rank_gain, minimum, mode)
+    candidates = retained.rename(columns={'predicted_gene': 'gene'})
+    row_keys = ['target_modality', 'compound_id', 'gene', 'comparison']
+    qualified = pd.MultiIndex.from_frame(candidates[row_keys])
+    all_pairs['passes_exploratory_rule'] = pd.MultiIndex.from_frame(all_pairs[row_keys]).isin(qualified)
     all_pairs.to_csv(output / "all_drug_gene_ranks.csv", index=False)
     queries.to_csv(output / "annotated_target_retrieval.csv", index=False)
     queries.groupby(["target_modality", "comparison", "method"], as_index=False).agg(
@@ -199,18 +266,36 @@ def save_tables(all_pairs, queries, output):
         Recall_at_1=("recall_at_1", "mean"), Recall_at_5=("recall_at_5", "mean"),
         Recall_at_10=("recall_at_10", "mean"),
     ).to_csv(output / "overall_retrieval_summary.csv", index=False)
-    candidates = all_pairs.loc[all_pairs.passes_exploratory_rule].copy()
     candidates = candidates.sort_values(["annotated_pair", "DeSCORT_rank", "rank_gain_vs_original"], ascending=[False, True, False])
-    candidates.loc[candidates.annotated_pair].to_csv(output / "A_annotated_candidates.csv", index=False)
-    candidates.loc[~candidates.annotated_pair].to_csv(output / "B_unannotated_candidates_NEEDS_LITERATURE.csv", index=False)
-    candidates.groupby(["target_modality", "compound_id", "compound_name", "gene", "annotated_pair"], as_index=False).agg(
+    for candidate_class, annotated in [('A', True), ('B', False)]:
+        tag = 'min' if mode == 'at-least' else 'exact'
+        folder = output/f'filtered_{candidate_class}_candidates_{tag}{minimum}_of4'
+        folder.mkdir(parents=True, exist_ok=True)
+        summaries = []
+        for modality in ['crispr', 'orf']:
+            part = retained.loc[retained.annotated_pair.eq(annotated) & retained.target_modality.eq(modality)].copy()
+            mean_candidates(part).to_csv(folder/f'{candidate_class}_{modality}_candidate_means.csv', index=False, encoding='utf-8-sig')
+            part.to_csv(folder/f'{candidate_class}_{modality}_passing_time_rows.csv', index=False, encoding='utf-8-sig')
+            summaries.append(dict(candidate_class=candidate_class, target_modality=modality,
+                n_retained_time_rows=len(part), n_retained_compound_gene_pairs=len(part[PAIR_KEYS].drop_duplicates()),
+                descort_top_k=candidate_args.descort_top_k, original_worse_than=candidate_args.original_worse_than,
+                minimum_rank_gain=candidate_args.minimum_rank_gain,
+                minimum_time_combinations=minimum, time_count_mode=mode))
+        pd.DataFrame(summaries).to_csv(folder/'filter_summary.csv', index=False)
+    format_candidate_export(candidates.loc[candidates.annotated_pair]).to_csv(
+        output / "A_annotated_candidates.csv", index=False)
+    format_candidate_export(candidates.loc[~candidates.annotated_pair]).to_csv(
+        output / "B_unannotated_candidates_NEEDS_LITERATURE.csv", index=False)
+    stability = candidates.groupby(["target_modality", "compound_id", "compound_name", "SMILES", "InChIKey", "gene", "annotated_pair"], as_index=False).agg(
         n_time_combinations_passing=("comparison", "nunique"),
         combinations=("comparison", lambda s: "|".join(sorted(s))),
-    ).to_csv(output / "candidate_time_stability.csv", index=False)
-    candidates.assign(
+    )
+    format_candidate_export(stability).to_csv(output / "candidate_time_stability.csv", index=False)
+    literature = candidates.assign(
         literature_status="not_reviewed", evidence_type="", citation="", mechanism_notes="",
         same_cell_context="", confound_notes="", final_case_decision="pending",
-    ).to_csv(output / "literature_review_template.csv", index=False)
+    )
+    format_candidate_export(literature).to_csv(output / "literature_review_template.csv", index=False)
     return candidates
 
 
@@ -287,7 +372,7 @@ def calculate_branch(args, target, manifests, labels, allowed, output):
     pd.DataFrame([dict(method=m, feature=f) for m, fs in features.items() for f in fs]).to_csv(output / "features_used.csv", index=False)
     for method, manifest in branch.items():
         manifest.assign(method=method).to_csv(output / f"{method}_selected_plates.csv", index=False)
-    candidates = save_tables(all_pairs, queries, output)
+    candidates = save_tables(all_pairs, queries, output, args.compound_structures, args)
     print(f"[{target}] {len(all_pairs):,} ranked pairs; A={int(candidates.annotated_pair.sum())}, B={int((~candidates.annotated_pair).sum())}", flush=True)
     return all_pairs, queries, representation_audit, features
 
@@ -384,6 +469,8 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     ranking_dir = Path(ranking_dir)
+    cell_line = getattr(export_args, "cell_line", "A549")
+    figure_title = f"{cell_line} chemical–gene retrieval"
     # Ranking can include Foundation; these figures compare DeSCORT and Original.
     summary = summary.loc[summary.method.isin(PLOT_METHODS)].copy()
     queries = queries.loc[queries.method.isin(PLOT_METHODS)].copy()
@@ -451,7 +538,7 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
         import sys
         sys.path.insert(0, str(export_args.qa_tools_dir))
         from audit_panel_alignment import require_matplotlib_panel_alignment
-        qa = ranking_dir / 'qa'
+        qa = qa_directory()
         qa.mkdir(parents=True, exist_ok=True)
         figure.canvas.draw()
         require_matplotlib_panel_alignment(figure, json_out=str(qa / f'{name}.alignment.json'),
@@ -508,7 +595,7 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
         ax.tick_params(axis='x', length=0, pad=10)
     for ax, metric, label in zip(axes, ['MRR', 'Recall_at_5'], ['MRR', 'Hit@5']):
         draw_panel(ax, metric, label)
-    fig.suptitle('A549 chemical–gene retrieval',
+    fig.suptitle(figure_title,
                  fontsize=TITLE_SIZE, fontweight='bold', y=.99)
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', bbox_to_anchor=(.5,.925), ncol=2, fontsize=12, frameon=False)
     # No footer/caption is rendered in the image. Its definitions are saved
@@ -519,7 +606,7 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
     for metric, label, suffix in [('MRR', 'MRR', 'MRR'), ('Recall_at_5', 'Hit@5', 'Hit5')]:
         single, ax = plt.subplots(figsize=(6.8, 5.9))
         draw_panel(ax, metric, label)
-        single.suptitle('A549 chemical–gene retrieval', fontsize=TITLE_SIZE, fontweight='bold', y=.99)
+        single.suptitle(figure_title, fontsize=TITLE_SIZE, fontweight='bold', y=.99)
         single.legend(*ax.get_legend_handles_labels(), loc='upper center', bbox_to_anchor=(.5,.925), ncol=2, fontsize=12, frameon=False)
         single.subplots_adjust(left=.13, right=.99, bottom=.15, top=.85)
         export_plot(single, f'overall_retrieval_{suffix}')
@@ -529,7 +616,7 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
     date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     metadata = {
         "date": date, "actual_descort_epochs": descort_epochs,
-        "figure_title": "A549 chemical–gene retrieval", "title_fontsize_pt": TITLE_SIZE,
+        "figure_title": figure_title, "cell_line": cell_line, "title_fontsize_pt": TITLE_SIZE,
         "title_fontweight": "bold", "legend_visible": True,
         "bar_order_left_to_right": list(PLOT_METHODS), "colors": COLORS,
         "bar_width": BAR_WIDTH, "bar_alpha": .86, "x_tick_fontsize_pt": 17,
@@ -551,7 +638,7 @@ def plot_overall_retrieval(summary, queries, output_dir, *, ranking_dir,
         "inputs": {str(ranking_dir/name):hashlib.sha256((ranking_dir/name).read_bytes()).hexdigest()
                    for name in ["overall_retrieval_summary.csv", "annotated_target_retrieval.csv"]},
     }
-    (output_dir/"overall_retrieval_plot_settings.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2)+"\n")
+    compact_json(output_dir/"overall_retrieval_plot_settings.json", metadata, required=False)
     notes = f"""# MRR / Hit@5 绘图与统计说明
 
 生成日期：{date}。DeSCORT模型版本：{descort_epochs} epochs。
@@ -606,6 +693,7 @@ def run(args):
                   descort_epochs=args.model_epochs, representation=args.temporal_representation,
                   methods=['Original', 'DeSCORT'], foundation_results=None)
     args = Namespace(**values)
+    args.compound_structures = load_compound_smiles(args.compound_metadata)
     for path in (args.descort_results,args.descort_data_root):
         epoch_labels=re.findall(r"(?:^|[/_])(\d+)epochs(?:[/_]|$)",str(path)) if path is not None else []
         if any(int(value)!=args.descort_epochs for value in epoch_labels):
@@ -669,7 +757,7 @@ def run(args):
             branch_features[target] = {m:len(f) for m,f in features.items()}
     all_pairs = pd.concat(pair_parts, ignore_index=True)
     queries = pd.concat(query_parts, ignore_index=True)
-    candidates = save_tables(all_pairs, queries, output)
+    candidates = save_tables(all_pairs, queries, output, args.compound_structures, args)
     evidence = combine_evidence(all_pairs, args.target_modalities, methods=tuple(sources))
     evidence.to_csv(output / "gene_evidence_summary.csv", index=False)
     candidate_evidence_overview(all_pairs, evidence, args.target_modalities, methods=tuple(sources)).to_csv(output / "candidate_gene_evidence.csv", index=False)
@@ -680,15 +768,17 @@ def run(args):
         sources={m:str(p) for m,p in sources.items()}, features_by_target_modality=branch_features,
         raw_feature_list=str(args.raw_feature_list), feature_vocab=str(args.feature_vocab),
         reference_seed=args.reference_seed, merged_script="06_compare.py",
+        compound_metadata=str(args.compound_metadata),
         representation=args.representation, native_vectors=args.representation == "native",
         pca_fit_scope="one shared query+candidate PCA per method/time comparison; no extra feature standardization" if args.representation == "pca95" else None,
         time_hours=HOURS, retrieval_direction="same-direction cosine similarity (higher is better)",
         aggregation=dict(compound="mean wells per Broad Sample", crispr="mean wells per guide, then median guides per target", orf="mean wells per target"),
-        thresholds=dict(descort_top_k=args.descort_top_k, original_worse_than=args.original_worse_than, minimum_rank_gain=args.minimum_rank_gain),
+        thresholds=dict(descort_top_k=args.descort_top_k, original_worse_than=args.original_worse_than, minimum_rank_gain=args.minimum_rank_gain,
+                        minimum_time_combinations=getattr(args, 'minimum_time_combinations', 3), time_count_mode=getattr(args, 'time_count_mode', 'at-least')),
         training_reuse=True, note="Class B is unannotated in these data, not verified. No cross-modality ranks/similarities are combined into a single score.")
-    (output / "settings.json").write_text(json.dumps(settings, indent=2)+"\n", encoding="utf-8")
+    compact_json(output / "settings.json", settings, required=True)
     (output / "README_zh.md").write_text(
-        "# A549 药物→CRISPR / Orf 基因检索\n\n"
+        f"# {args.cell_line} 药物→CRISPR / Orf 基因检索\n\n"
         "本目录由06_compare.py一次完成排名和绘图；两种方法比较图见figures/（若设置--figure-dir则见指定目录）。\n"
         "原始脚本05_rank_chemical_gene_cases.py及旧绘图脚本均不是运行依赖。\n"
         "本分析复用参与微调的数据，只作已见数据上的探索性分析，不证明泛化或因果机制。\n"
@@ -697,7 +787,8 @@ def run(args):
         "crispr/ 与 orf/ 分别保存完整排名、A/B候选、时间稳定性、样本核对和实际特征清单。根目录保存带target_modality字段的合并长表。\n"
         f"gene_evidence_summary.csv 按药物ID、名称、目标基因并列展示全部时间组合和{len(sources)}种表示的排名；列名明确标出实际小时数。\n"
         "candidate_gene_evidence.csv 为易读候选总览：分别列出CRISPR/Orf在四个时间组合的排名范围和通过筛选的组合数；不是跨模态合成分数。详细逐时间排名见gene_evidence_summary.csv。\n"
-        "该表只保留至少一个分支、一个时间组合通过筛选的配对。evidence_modalities表示哪些分支通过规则，不表示验证或要求两分支一致。\n"
+        f"A/B候选及candidate_gene_evidence.csv要求同一模态、药物ID、基因通过排名条件的不同时间组合数{'至少' if getattr(args, 'time_count_mode', 'at-least') == 'at-least' else '恰好'}为{getattr(args, 'minimum_time_combinations', 3)}/4。evidence_modalities表示哪些分支通过完整规则，不表示验证或要求两分支一致。\n"
+        "filtered_A_candidates_*和filtered_B_candidates_*保存各模态通过的时间行及均值表；平均排名不是重新检索的排名。all_drug_gene_ranks.csv保留所有排名，passes_rank_rule标记排名初筛，passes_exploratory_rule标记最终筛选。\n"
         "每条分支四个时间组合单独排序；CRISPR为96/144h，Orf为48/96h，Compound为24/48h。不混成一个总分，也不取两分支中的最佳排名作为总体成绩。\n"
         "Original使用该分支所选文件、3344名单及词表的数值特征交集；因此添加Orf不会改变CRISPR分支的特征空间。每种表示内部的查询/候选使用相同特征。\n"
         f"先逐孔核对{len(sources)}种表示的Batch/Plate/Well/目标/试剂；Compound还核对名称。原始特征已预处理，不额外进行特征标准化。\n"

@@ -28,18 +28,31 @@ from descort.biological.umap_analysis import (
     compare,
     gene_sets,
     parser,
+    prepare_pathway_enrichment,
     redraw_combined_pathways,
     run_neighbor_plots,
 )
 
 
+from descort.biological.output import clean_analysis_outputs, set_output_root
+
+
+from descort.biological.plot_style import configure_black_text_axes
+
+
+@clean_analysis_outputs
 def main():
+    configure_black_text_axes()
     args=parser().parse_args()
     if not 0<args.pca_variance<1:raise ValueError('pca-variance must be in (0,1)')
     if not 0<args.top_fraction<=1 or not 0<=args.compact_percentile<=100:raise ValueError('Invalid fraction/percentile')
     if not 0<args.pathway_plot_fraction<=1:raise ValueError('pathway-plot-fraction must be in (0,1]')
-    if args.min_go_kegg_genes<2 or args.min_annotated_genes<2 or args.threads<1 or args.max_pathway_plots<0:raise ValueError('Invalid size/thread parameter')
+    if args.max_go_kegg_genes<0:raise ValueError('max-go-kegg-genes must be nonnegative; 0 means unlimited')
+    if args.max_go_kegg_genes and args.max_go_kegg_genes<args.min_go_kegg_genes:raise ValueError('max-go-kegg-genes must be >= min-go-kegg-genes or 0')
+    if args.min_go_kegg_genes<5 or args.min_annotated_genes<5 or args.threads<1 or args.max_pathway_plots<0:raise ValueError('Pathways require at least 5 genes; invalid size/thread parameter')
+    if not 0 < args.enrichment_fdr < 1:raise ValueError('enrichment-fdr must be in (0,1)')
     args.output_dir=args.output_dir.resolve();args.output_dir.mkdir(parents=True,exist_ok=True)
+    set_output_root(args.output_dir)
     logging.getLogger('fontTools').setLevel(logging.WARNING)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s | %(levelname)s | %(message)s',handlers=[logging.StreamHandler(),logging.FileHandler(args.output_dir/f'{args.stage}.log')])
     plt.rcParams.update({'font.family':'sans-serif','font.sans-serif':['DejaVu Sans'],'font.size':10,'axes.linewidth':.8,'pdf.fonttype':42,'svg.fonttype':'none','axes.spines.top':False,'axes.spines.right':False})
@@ -65,8 +78,9 @@ def main():
         LOG.info('Input checks passed');return
     if args.stage in ['all','model','original']:
         sets=gene_sets(args)
-        if args.stage in ['all','model']:model=analyze('model',args,sets)
-        if args.stage in ['all','original']:original=analyze('original',args,sets)
+        enrichment, query_genes = prepare_pathway_enrichment(args,sets)
+        if args.stage in ['all','model']:model=analyze('model',args,sets,enrichment,query_genes)
+        if args.stage in ['all','original']:original=analyze('original',args,sets,enrichment,query_genes)
     if args.stage in ['all','compare']:compare(model,original,args)
     if args.stage=='all' and args.query_gene:
         run_neighbor_plots(args,model,original)

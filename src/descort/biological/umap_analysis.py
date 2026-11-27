@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gene/guide aggregation, PCA/UMAP, pathway compactness and paired comparison."""
 from pathlib import Path
+from .output import qa_directory
 import textwrap
 from scipy.spatial.distance import cdist
 import argparse
@@ -22,7 +23,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import duckdb
-from scipy.stats import wilcoxon
+from scipy.stats import hypergeom, wilcoxon
+from statsmodels.stats.multitest import multipletests
 from sklearn.decomposition import PCA
 from sklearn.metrics import pairwise_distances
 from threadpoolctl import threadpool_limits
@@ -85,11 +87,15 @@ def parser():
     p.add_argument('--umap-metric', default='cosine')
     p.add_argument('--distance-metric', default='cosine')
     p.add_argument('--min-go-kegg-genes', type=int, default=5)
-    p.add_argument('--max-go-kegg-genes', type=int, default=200)
-    p.add_argument('--min-annotated-genes', type=int, default=2)
+    p.add_argument('--max-go-kegg-genes', type=int, default=0,
+                   help='Maximum overlapping genes per GO/KEGG term; 0 means no upper limit')
+    p.add_argument('--min-annotated-genes', type=int, default=5)
+    p.add_argument('--enrichment-fdr', type=float, default=.05,
+                   help='Keep pathways with BH-adjusted enrichment P below this cutoff; correct within each database')
     p.add_argument('--max-annotated-genes', type=int)
     p.add_argument('--compact-percentile', type=float, default=100)
-    p.add_argument('--top-fraction', type=float, default=.30)
+    p.add_argument('--top-fraction', type=float, default=1.0,
+                   help='Fraction of strictly matched pathways in comparison boxplots; 1 uses all eligible pathways')
     p.add_argument('--top-rank-by', choices=['model_distance','improvement','original_distance'], default='model_distance')
     p.add_argument('--exclude-databases', nargs='*', default=['ANNOTATED'])
     p.add_argument('--selected-pathways-json', type=Path, help='JSON list of [database, pathway]; default is the notebook list of 12')
@@ -123,6 +129,7 @@ def gene_sets(args):
         data = json.loads(args.gene_sets_json.read_text())
     else:
         import gseapy as gp
+        from gseapy.utils import DEFAULT_CACHE_PATH
         cache = args.library_cache or args.output_dir/'library_cache'
         cache.mkdir(parents=True, exist_ok=True)
         data = {}
@@ -131,12 +138,14 @@ def gene_sets(args):
             if path.exists():
                 data[db] = json.loads(path.read_text())
             else:
-                LOG.info('Fetching %s (use --gene-sets-json for offline execution)', name)
+                local_gmt = Path(DEFAULT_CACHE_PATH)/f'Enrichr.{name}.gmt'
+                source = str(local_gmt) if local_gmt.is_file() else name
+                LOG.info('Loading %s from %s', name, local_gmt if local_gmt.is_file() else 'Enrichr')
                 try:
-                    data[db] = gp.get_library(name=name, organism='Human')
+                    data[db] = gp.get_library(name=source, organism='Human')
                 except Exception as exc:
                     raise RuntimeError(f'Cannot fetch {name}; provide --gene-sets-json or populate {cache}') from exc
-                save_json(path, data[db])
+                save_json(path, data[db], required=True)
     annotated = json.loads(args.annotated_gene_sets.read_text())
     data['ANNOTATED'] = annotated
     clean = {}
@@ -149,7 +158,7 @@ def gene_sets(args):
                 LOG.warning('Skipping invalid gene set: %s / %s',db,pathway)
                 continue
             clean[db][pathway] = list(dict.fromkeys(str(v).strip() for v in value if v is not None and str(v).strip()))
-    save_json(args.output_dir/'gene_sets_used.json',clean)
+    save_json(args.output_dir/'gene_sets_used.json',clean, required=True)
     return clean
 
 
@@ -187,7 +196,68 @@ def select_pathway_plots(frame, fraction=1.0, maximum=0):
     return ranked.head(count)
 
 
-def analyze(representation, args, sets):
+def calculate_pathway_enrichment(sets, background, query, cutoff=.05):
+    """ORA with a common measured background; BH includes every term in each library."""
+    background, query = set(background), set(query)
+    if not query or not query < background:
+        raise ValueError('Enrichment requires a nonempty query smaller than its measured background; provide a hit list')
+    rows = []
+    for db, pathways in sets.items():
+        library = []
+        for name, genes in pathways.items():
+            members = set(genes) & background
+            overlap = members & query
+            expected = len(query) * len(members) / len(background)
+            library.append(dict(database=db, pathway=name,
+                background_genes=len(background), query_genes=len(query),
+                pathway_background_genes=len(members), overlap_genes=len(overlap),
+                expected_overlap=expected,
+                fold_enrichment=len(overlap)/expected if expected else np.nan,
+                enrichment_p_value=float(hypergeom.sf(len(overlap)-1, len(background), len(members), len(query))),
+                enrichment_genes=';'.join(sorted(overlap))))
+        if library:
+            adjusted = multipletests([row['enrichment_p_value'] for row in library], method='fdr_bh')[1]
+            for row, value in zip(library, adjusted):
+                row['enrichment_p_adjust_BH'] = float(value)
+                row['enrichment_significant'] = bool(value < cutoff)
+            rows.extend(library)
+    return pd.DataFrame(rows)
+
+
+def prepare_pathway_enrichment(args, sets):
+    """Aggregate each input once and align the background/query across representations."""
+    valid, selected = {}, {}
+    for rep in ['model', 'original']:
+        result = args.output_dir / rep / 'results'
+        result.mkdir(parents=True, exist_ok=True)
+        files = get_files(getattr(args, rep+'_input'), args.plates)
+        features, _ = inspect_input(files, rep, args, result)
+        cached = getattr(args, rep+'_gene_profiles')
+        frame = pd.read_parquet(cached) if cached else aggregate(files, features, args)
+        if not frame.index.is_unique or not set(features) <= set(frame.columns):
+            raise ValueError(f'{rep}: invalid cached gene profiles')
+        frame = frame[features].copy()
+        frame.index = frame.index.astype(str)
+        frame = frame.loc[frame.index != args.control_key_word]
+        valid[rep] = set(frame.index[np.isfinite(frame.to_numpy()).all(axis=1)])
+        hits, _, _ = select_gene_profiles(frame, args)
+        selected[rep] = set(hits.index)
+        cache = result / 'all_gene_profiles.parquet'
+        frame.to_parquet(cache)
+        setattr(args, rep+'_gene_profiles', cache)
+    background = valid['model'] & valid['original']
+    query = selected['model'] & selected['original'] & background
+    table = calculate_pathway_enrichment(sets, background, query, args.enrichment_fdr)
+    table.to_csv(args.output_dir/'pathway_enrichment.csv', index=False)
+    pd.DataFrame({'gene': sorted(background)}).to_csv(args.output_dir/'enrichment_background_genes.csv', index=False)
+    pd.DataFrame({'gene': sorted(query)}).to_csv(args.output_dir/'enrichment_query_genes.csv', index=False)
+    LOG.info('Enrichment: %d query genes / %d common finite background genes; BH within each database', len(query), len(background))
+    return table, query
+
+
+def analyze(representation, args, sets, enrichment=None, query_genes=None):
+    if enrichment is None:
+        enrichment, query_genes = prepare_pathway_enrichment(args, sets)
     import umap.umap_ as umap
     out = args.output_dir/representation
     result, figures = out/'results', out/'figures'
@@ -206,6 +276,7 @@ def analyze(representation, args, sets):
         info['aggregation_skipped'] = True
     profiles.to_parquet(result/'all_gene_profiles.parquet')
     hit, missing, selection_mode = select_gene_profiles(profiles, args)
+    hit = hit.loc[hit.index.isin(query_genes)]
     selected_before_qc = len(hit)
     pd.DataFrame({'gene':missing}).to_csv(result/'missing_hit_genes.csv',index=False)
     invalid = ~np.isfinite(hit.to_numpy()).all(axis=1)
@@ -232,21 +303,28 @@ def analyze(representation, args, sets):
     ax.set(xlabel='UMAP1',ylabel='UMAP2',title=f'{args.dataset_name} {gene_label}: {representation}')
     fig.tight_layout();export(fig,figures/'00_global_hit_gene_UMAP',args.png_dpi,formats=args.figure_formats)
     rows=[]
+    significant = enrichment.loc[enrichment.enrichment_significant].set_index(['database', 'pathway'])
     for db,pathways in sets.items():
         for name,genes in pathways.items():
+            if (db, name) not in significant.index:
+                continue
             valid=[g for g in genes if g in pca_df.index]; n=len(valid)
             lower=args.min_annotated_genes if db=='ANNOTATED' else args.min_go_kegg_genes
-            upper=args.max_annotated_genes if db=='ANNOTATED' else args.max_go_kegg_genes
+            upper=args.max_annotated_genes if db=='ANNOTATED' else (args.max_go_kegg_genes or None)
             if n<lower or (upper is not None and n>upper): continue
             distance=pairwise_distances(pca_df.loc[valid],metric=args.distance_metric)
             values=distance[np.triu_indices(n,k=1)];values=values[np.isfinite(values)]
             if not len(values):continue
+            evidence = significant.loc[(db, name)]
             rows.append(dict(representation=representation,database=db,pathway=name,n_genes=n,n_pairs=len(values),
+                             enrichment_p_value=evidence.enrichment_p_value,
+                             enrichment_p_adjust_BH=evidence.enrichment_p_adjust_BH,
+                             fold_enrichment=evidence.fold_enrichment,
                              mean_distance=float(values.mean()),median_distance=float(np.median(values)),
                              std_distance=float(values.std()),min_distance=float(values.min()),
                              q25_distance=float(np.quantile(values,.25)),q75_distance=float(np.quantile(values,.75)),
                              max_distance=float(values.max()),genes=';'.join(valid)))
-    if not rows:raise RuntimeError('No valid pathways; check hit genes and gene sets')
+    if not rows:raise RuntimeError('No significantly enriched pathways meet the minimum gene count')
     table=pd.DataFrame(rows).sort_values(['database','mean_distance']).reset_index(drop=True)
     thresholds={db:float(np.percentile(sub.mean_distance,args.compact_percentile)) for db,sub in table.groupby('database') if db!='ANNOTATED'}
     summary = table.groupby('database').agg(valid_pathways=('pathway','size'), median_n_genes=('n_genes','median'), median_distance=('mean_distance','median')).reset_index()
@@ -278,7 +356,7 @@ def analyze(representation, args, sets):
             coordinate_rows.append(dict(database=row.database,pathway=row.pathway,gene=gene,
                                         UMAP1=float(coord.loc[gene,'UMAP1']),UMAP2=float(coord.loc[gene,'UMAP2']),
                                         n_genes=row.n_genes,mean_distance=row.mean_distance,distance_rank=row.distance_rank))
-    save_json(result/'plotted_pathway_gene_dict.json',plotted_sets)
+    save_json(result/'plotted_pathway_gene_dict.json',plotted_sets, required=True)
     pd.DataFrame(coordinate_rows).to_csv(result/'pathway_gene_UMAP_coordinates.csv',index=False)
     plot_count=0
     rendered_rows=[]
@@ -357,7 +435,7 @@ def paired_plot(frame, stem, args, grouped=False):
         ax.plot([0,0,.6,.6],[y-.02*span,y,y,y-.02*span],color='#586168',lw=.9)
         ax.text(.3,y+.08*span,star,ha='center',fontsize=12)
         for i,vals in enumerate([model,original]):ax.text(i*.6,hi+.025*span,f'{vals.mean():.3f}',ha='center',fontsize=9)
-        ax.set(xlim=(-.5,1.1),ylim=(lo-.12*span,hi+.45*span),xticks=[0,.6],xticklabels=['DeSCORT','Original'],title=f'{db or "Selected pathways"} (n = {len(sub)})')
+        ax.set(xlim=(-.5,1.1),ylim=(lo-.12*span,hi+.45*span),xticks=[0,.6],xticklabels=['DeSCORT','Original'],title=f'{db or ("All eligible pathways" if args.top_fraction == 1 and stem.name.startswith("selected_pathway") else "Selected pathways")} (n = {len(sub)})')
         if not grouped:ax.set_ylabel('Mean within-pathway cosine distance')
     if grouped:fig.supylabel('Mean within-pathway cosine distance',fontsize=12)
     fig.subplots_adjust(left=.08 if grouped else .18,right=.98,bottom=.16,top=.83,wspace=.30)
@@ -369,6 +447,12 @@ def compare(model_dir, original_dir, args):
     def load(folder,rep,selected=False):
         prefix='selected_pathway_df' if selected else 'pathway_distance_df'
         d=pd.read_csv(folder/f'{prefix}_{rep}.csv')
+        if 'enrichment_p_adjust_BH' not in d:
+            raise ValueError('Cached pathway tables predate enrichment filtering; rerun --stage all')
+        if (d.enrichment_p_adjust_BH.isna().any()
+                or not d.enrichment_p_adjust_BH.lt(args.enrichment_fdr).all()
+                or not d.n_genes.ge(5).all()):
+            raise ValueError('Cached pathways fail the current FDR/gene-count filter; rerun --stage all')
         if d.duplicated(['database','pathway']).any():raise ValueError('Duplicate pathway keys')
         return d
     def merge(original,model):
@@ -400,7 +484,7 @@ def compare(model_dir, original_dir, args):
     summary=dict(common_selected_pathways=len(common),different_gene_sets=int((~common.same_genes).sum()),excluded_databases=args.exclude_databases,
                  all_strict=paired_summary(full),top_subset=paired_summary(top),manual_subset=paired_summary(manual_valid),
                  top_fraction=args.top_fraction,top_rank_by=args.top_rank_by,
-                 interpretation='Top subset is selected using observed distances; its P values are exploratory. Overlapping gene sets are not independent. Compactness alone does not establish biological specificity.',
+                 interpretation=('All strictly matched eligible pathways are used; no distance-based subset selection. ' if args.top_fraction == 1 else 'Top subset is selected using observed distances; its P values are exploratory. ') + 'Overlapping gene sets are not independent. Compactness alone does not establish biological specificity.',
                  model_results=str(model_dir),original_results=str(original_dir))
     save_json(out/'comparison_summary.json',summary);LOG.info('Comparison: %s',summary)
 
@@ -500,6 +584,7 @@ def plot_combined_pathways(coord, plotted_sets, figures, args, representation):
         rgb = np.asarray(matplotlib.colors.to_rgb(color))
         text_color = tuple(np.clip(rgb * 0.76, 0, 1))
         label = ax.text(anchors[index][0], anchors[index][1], pathway_label(database, pathway_name, width=22), ha='center', va='center', fontsize=7.4, fontweight='semibold', linespacing=1.08, color=text_color, zorder=5)
+        label.set_gid('pathway-colored-label')
         best = None
         for (dx_pt, dy_pt) in candidate_offsets:
             candidate_pixel = anchor_pixels[index] + pixels_per_point * np.array([dx_pt, dy_pt])
@@ -536,7 +621,12 @@ def plot_combined_pathways(coord, plotted_sets, figures, args, representation):
 
 
 def redraw_combined_pathways(result, args, representation):
-    """Read exported coordinates and selected gene sets without rerunning PCA/UMAP."""
+    """Read enrichment-filtered coordinates and gene sets without rerunning PCA/UMAP."""
+    selected = pd.read_csv(result/f'selected_pathway_df_{representation}.csv')
+    if ('enrichment_p_adjust_BH' not in selected
+            or not selected.enrichment_p_adjust_BH.lt(args.enrichment_fdr).all()
+            or not selected.n_genes.ge(5).all()):
+        raise ValueError('Cached pathways lack the current enrichment filter; rerun --stage all')
     coord = pd.read_csv(result/'global_hit_gene_UMAP.csv', index_col=0)
     coord.index = coord.index.astype(str)
     sets = json.loads((result/'plotted_pathway_gene_dict.json').read_text())
@@ -555,6 +645,7 @@ def select_neighbor_query(table, gene, top_n):
 
 
 def save_neighbor_figure(fig, stem, qa, args):
+    qa = qa_directory()
     from .audit_panel_alignment import require_matplotlib_panel_alignment
     require_matplotlib_panel_alignment(fig, json_out=str(qa/(stem.name+'.alignment.json')),
         overlay_svg=str(qa/(stem.name+'.alignment.svg')), require_panel_labels=False, strict=True)
@@ -572,13 +663,15 @@ def plot_query_example(neighbor_table, gene, args, figures, qa):
            title=f'Nearest neighbours of {gene}')
     handles = [
         Line2D([0], [0], marker='s', color='none', markerfacecolor='#BC3C28',
-               markeredgecolor='none', label='Known biological support'),
+               markeredgecolor='none', markeredgewidth=0, linestyle='None',
+               label='Known biological support'),
         Line2D([0], [0], marker='s', color='none', markerfacecolor='#AEB5BA',
-               markeredgecolor='none', label='No support in tested resources'),
+               markeredgecolor='none', markeredgewidth=0, linestyle='None',
+               label='No support in tested resources'),
     ]
     ax.legend(
         handles=handles, frameon=False, loc='upper center',
-        bbox_to_anchor=(0.5, -0.13), ncol=1,
+        bbox_to_anchor=(0.5, -0.13), ncol=2,
     )
     save_neighbor_figure(fig, figures/f'figure7_query_example_{gene}', qa, args)
 
@@ -622,7 +715,7 @@ def annotate_neighbor_support(table, genes, sets, args):
     for db in LIBRARIES:
         for term,members in sets.get(db,{}).items():
             members=set(map(str,members)) & universe
-            if len(members)<args.min_go_kegg_genes or len(members)>args.max_go_kegg_genes:continue
+            if len(members)<args.min_go_kegg_genes or (args.max_go_kegg_genes and len(members)>args.max_go_kegg_genes):continue
             for gene in members:membership[db][gene].add(term)
     wanted={tuple(sorted((a,b))) for a,b in zip(table.query_gene,table.neighbor_gene)}
     supported=set()
@@ -651,7 +744,7 @@ def run_neighbor_plots(args, model_results=None, original_results=None):
         return None
     if args.query_top_n<1:raise ValueError('query-top-n must be positive')
     out=args.output_dir/'neighbor_queries'
-    figures,results,qa=out/'figures',out/'results',out/'qa'
+    figures,results,qa=out/'figures',out/'results',qa_directory()
     for folder in [figures,results,qa]:folder.mkdir(parents=True,exist_ok=True)
     model,model_info=neighbor_profiles('model',args,model_results)
     original,original_info=neighbor_profiles('original',args,original_results)

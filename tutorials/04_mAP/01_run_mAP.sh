@@ -85,7 +85,7 @@ need_plate_list=""
 # mAP calculation settings
 # -------------------------------
 # random_seeds="42 2026 2025 2024 2023"
-random_seeds="42"
+# random_seeds="42"
 n_jobs=20
 sample_method="random"
 # sample_method="all"

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Resolve JUMP pilot perturbations to fields, download five channels, and render RGB."""
+"""Download five JUMP channels and render fixed-range ImageJ Composite Max RGB."""
 
 import csv
 import json
 import os
 from pathlib import Path
+from .output import figure_stem
 import re
 import subprocess
 from urllib.parse import urlparse
@@ -20,8 +21,10 @@ import tifffile
 
 S3_METADATA = 's3://cellpainting-gallery/cpg0000-jump-pilot/source_4/workspace/load_data_csv/'
 CHANNELS = ['DNA', 'ER', 'RNA', 'AGP', 'Mito']
-COLORS = {'DNA': [0, 0, 1], 'ER': [0, 1, 0], 'RNA': [1, 1, 0],
-          'AGP': [1, 0, 0], 'Mito': [1, 0, 1]}
+from .imagej_composite import FIJI_DISPLAY, prepare_imagej, render_composite_max
+
+# LUT names, rather than RGB multipliers: AGP uses the full Orange Hot table.
+COLORS = {channel: FIJI_DISPLAY[channel]['lut'] for channel in CHANNELS}
 INDEX_COLUMNS = ['Source', 'Batch', 'Plate', 'Well', 'Treatment', 'Pert_IName',
                  'Perturbation_Category', 'Cell_Line', 'Timepoint']
 
@@ -123,70 +126,69 @@ def timepoint_tag(annotation):
 
 
 def render_field(row, annotation, folder, args):
+    """Download/cache raw TIFFs, then use the actual ImageJ Composite Max renderer."""
     folder.mkdir(parents=True, exist_ok=True)
     raw_folder = folder / 'raw'
     raw_folder.mkdir(exist_ok=True)
-    scaled, channel_info = [], []
+    channel_info, channel_paths = [], {}
     time_tag = timepoint_tag(annotation)
     shape = None
     for channel in CHANNELS:
         url = row[f'URL_Orig{channel}']
         source_name = Path(urlparse(url).path)
         path = raw_folder / f'{source_name.stem}_{time_tag}{source_name.suffix}'
-        # Reuse downloads from the earlier layout, without downloading them again.
         legacy = (folder.parents[3] / annotation['Plate'] / annotation['Well'] /
                   folder.name / 'raw' / source_name.name)
         if not path.exists() and legacy.is_file():
             os.link(legacy, path)
         image = download_channel(url, path)
+        if image.dtype != np.uint16:
+            raise ValueError(f'ImageJ fixed ranges require 16-bit unsigned TIFFs: {path}')
         if shape is not None and image.shape != shape:
             raise ValueError('Channel image dimensions do not match')
         shape = image.shape
-        low, high = np.percentile(image, [args.low_percentile, args.high_percentile])
-        values = (np.clip((image.astype(np.float32) - low) / (high - low), 0, 1)
-                  if high > low else np.zeros(shape, dtype=np.float32))
-        scaled.append(values)
-        rgb = values[:, :, None] * np.asarray(COLORS[channel], dtype=np.float32)
-        save_display_image(rgb, folder / f'{channel}_color_{time_tag}', args.dpi)
+        channel_paths[channel] = path
+        display = FIJI_DISPLAY[channel]
         channel_info.append(dict(channel=channel, s3_url=url, local_tiff=str(path.resolve()),
                                  dtype=str(image.dtype), shape=list(shape),
                                  raw_min=float(image.min()), raw_max=float(image.max()),
-                                 display_low=float(low), display_high=float(high),
-                                 rgb_weights=COLORS[channel]))
-    # Equal-weight additive pseudocoloring, followed by one global display stretch.
-    colored = [values[:, :, None] * np.asarray(COLORS[c], dtype=np.float32)
-               for c, values in zip(CHANNELS, scaled)]
-    merged = sum(colored) / len(CHANNELS)
-    maximum = float(merged.max())
-    if maximum > 0:
-        merged /= maximum
-    save_display_image(merged, folder / f'merged_rgb_{time_tag}', args.dpi)
+                                 display_low=display['minimum'], display_high=display['maximum'],
+                                 imagej_channel=display['channel_number'], lut=display['lut']))
+    rendering = render_composite_max(channel_paths, folder, time_tag, args)
+    # Montage layout only: all colored pixels and the merged pixels come from ImageJ.
+    colored = []
+    for channel in CHANNELS:
+        with Image.open(folder / f'{channel}_color_{time_tag}.png') as image:
+            colored.append(np.asarray(image.convert('RGB')))
+    with Image.open(folder / f'merged_rgb_{time_tag}.png') as image:
+        merged = np.asarray(image.convert('RGB'))
     fig, axes = plt.subplots(2, 3, figsize=(12, 8))
     for ax, channel, rgb in zip(axes.flat, CHANNELS, colored):
         ax.imshow(rgb)
-        ax.set_title(channel)
+        ax.set_title(f'{channel} ({COLORS[channel]})')
         ax.axis('off')
     axes.flat[-1].imshow(merged)
-    axes.flat[-1].set_title('Merged RGB')
+    axes.flat[-1].set_title('Merged RGB (ImageJ Composite Max)')
     axes.flat[-1].axis('off')
     fig.suptitle(f'{args.compound or args.gene} | {args.perturbation_type} | {annotation["Cell_Line"]} | {time_tag}\n'
                  f'{annotation["Plate"]} / {annotation["Well"]} / site {row["Metadata_Site"]}')
     fig.tight_layout(rect=[0, 0, 1, .94])
-    panel_path = folder / f'channels_and_merged_{time_tag}.png'
+    panel_stem = figure_stem(folder / f'channels_and_merged_{time_tag}')
+    panel_path = panel_stem.with_suffix('.png')
     fig.savefig(panel_path, dpi=args.dpi)
     plt.close(fig)
     manifest = dict(annotation=annotation, site=row['Metadata_Site'],
                     load_data_row=row, channels=channel_info,
                     display=dict(dpi=args.dpi, native_image_shape=list(shape),
-                                 montage_inches=[12, 8],
-                                 output_format='PNG', bits_per_sample=8,
-                                 percentiles=[args.low_percentile, args.high_percentile],
-                                 per_channel_scaling=True, illumination_correction=False,
-                                 merge='equal weights; additive RGB; global maximum stretch',
-                                 note='Display intensities are independently scaled per field/channel; '
-                                      'not suitable for quantitative brightness comparisons.'))
+                                 montage_inches=[12, 8], output_format='PNG', bits_per_sample=8,
+                                 fixed_ranges=True, percentiles=None,
+                                 per_channel_scaling='Fixed CPJUMP1 display ranges shared across fields',
+                                 illumination_correction=False, merge=rendering['merge'],
+                                 channel_averaging=False, global_normalization=False,
+                                 note='Display-only fixed range mapping; original 16-bit TIFFs are retained.'),
+                    imagej=rendering)
     (folder / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'Finished: {panel_path}', flush=True)
     return dict(batch=annotation['Batch'], plate=annotation['Plate'], well=annotation['Well'],
-                timepoint_hours=annotation['Timepoint'],
-                site=row['Metadata_Site'], output_directory=str(folder.resolve()))
+                timepoint_hours=annotation['Timepoint'], site=row['Metadata_Site'],
+                output_directory=str(folder.resolve()), render_mode='ImageJ Composite Max')

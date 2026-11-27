@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
 """Compare cross-modality profiles and run the built-in temporal retrieval workflow.
 
-Configure all paths and run options in 06_compare.sh. The pooled-profile and
+Configure all paths and run options in 06_compare.sh (A549, 150 epochs;
+output: result/06_compare/A549_150epochs). Run 05_umap.sh first to prepare the
+model/original profile bundles under result/05_umap/A549_150epochs. The pooled-profile and
 time-stratified retrieval analyses intentionally retain separate definitions.
+Distance, MRR and Hit figures use individual noncontrol compound-target pairs without
+within-gene averaging; CRISPR-ORF contributes one observation per gene.
 Profile comparison also plots Model–Original Top-k ranking overlap for
-Compound–CRISPR, Compound–ORF and CRISPR–ORF (k=5,10,...,100 by default).
+individual Compound–CRISPR/Compound–ORF pairs and unique CRISPR–ORF pairs
+(k=5,10,...,100 by default). Output root is configured in 06_compare.sh.
+Temporal A/B candidates include SMILES and InChIKey from the compound metadata
+configured in 06_compare.sh, joined by exact Broad Sample ID rather than name.
+Candidate exports use predicted_gene and place SMILES and InChIKey last.
+Candidates must pass the configured rank thresholds in at least 3/4 time
+comparisons per modality/compound ID/gene by default. A/B per-modality mean
+tables are exported automatically using the shared candidate-filtering code.
+Full runs export 11 sequentially numbered figures: eight pooled-profile views
+and three temporal retrieval views. Scatter, four-panel Hit and individual
+Hit@K figures are omitted; their numerical statistics remain available.
 """
 
 # Support direct execution from this checkout, independently of the working directory.
 from pathlib import Path as _Path
 import sys as _sys
-_SOURCE = _Path("/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/src")
+_SOURCE = _Path(__file__).resolve().parents[2] / 'src'
 if str(_SOURCE) not in _sys.path:
     _sys.path.insert(0, str(_SOURCE))
 
 from pathlib import Path
 import json
+import csv
 from threadpoolctl import threadpool_limits
 
 from descort.multimodality.comparison import (
@@ -38,17 +53,29 @@ from descort.multimodality.comparison import (
 )
 
 
+from descort.multimodality.output import clean_analysis_outputs, compact_json, set_output_root
+
+
+@clean_analysis_outputs
 def main():
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    set_output_root(args.output_dir)
     for name in ['audit_panel_alignment.py', 'audit_pdf_text.py', 'audit_figure_collisions.py']:
         if not (args.qa_tools_dir / name).is_file():
             raise FileNotFoundError(args.qa_tools_dir / name)
     manifest = {'status': 'running', 'stages': {}, 'parameters': {
         name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()}}
-    manifest_path = args.output_dir / 'run_manifest.json'
+    compact_json(args.output_dir / 'run_parameters.json', manifest['parameters'])
+    manifest_path = args.output_dir / 'run_status.csv'
     def save_status():
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+        row = {'status': manifest['status'], **manifest['stages'],
+               'cell_line': args.cell_line, 'model_epochs': args.model_epochs,
+               'error': manifest.get('error', '')}
+        with manifest_path.open('w', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
     save_status()
     try:
         if 'comparison' in args.stages:

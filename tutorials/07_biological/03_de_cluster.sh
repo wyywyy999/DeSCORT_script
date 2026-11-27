@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Embedding-only clustering, differential morphology, biological validation and neighbour queries.
+# Figure 12: paired vertical lollipops, ascending two-method mean, shared zero baseline.
 # Enrichment statistics are saved here; use 04_cluster_enrichment.sh for cluster bubble plots.
 set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-/data/home/wangyongyan/miniconda3/envs/DeSCORT/bin/python}"
 
 # Export cached neighbor tables only (figures are in 01_umap_analysis.sh): bash 03_de_cluster.sh --stage query --query-gene PSMA1 ATP6V0C
 # Redraw revised panels from cached results: bash 03_de_cluster.sh --stage plot
@@ -70,7 +73,7 @@ export NUMBA_CACHE_DIR="/tmp/descort_de_cluster_numba_1021"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
-exec python -u "03_de_cluster.py" \
+exec "$PYTHON_BIN" -u "$SCRIPT_DIR/03_de_cluster.py" \
     --model-input "$MODEL_INPUT" --original-input "$ORIGINAL_INPUT" \
     --original-features-pkl "$ORIGINAL_FEATURES_PKL" --hit-file "$HIT_FILE" \
     --corum-file "$CORUM_FILE" --string-file "$STRING_FILE" \

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve JUMP pilot perturbations, download five channels, and render RGB images.
+"""Resolve JUMP perturbations, download up to 100 sites, and render ImageJ Composite Max.
 
 Configure query lists, absolute resource paths and display settings in 07_get_image.sh.
 """
@@ -19,10 +19,14 @@ import pandas as pd
 from descort.multimodality.get_image import (
     CHANNELS, COLORS, INDEX_COLUMNS, S3_METADATA,
     aws_copy, build_index, find_candidates, download_channel,
-    save_display_image, timepoint_tag, render_field,
+    save_display_image, timepoint_tag, render_field, prepare_imagej, FIJI_DISPLAY,
 )
 
 
+from descort.multimodality.output import clean_analysis_outputs, compact_json, set_output_root
+
+
+@clean_analysis_outputs
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     query = parser.add_mutually_exclusive_group(required=True)
@@ -38,8 +42,8 @@ def main():
     parser.add_argument('--site', type=int, default=1)
     parser.add_argument('--all-sites', action='store_true',
                         help='Select all sites in each matching well; overrides --site')
-    parser.add_argument('--max-fields', type=int, default=1,
-                        help='Maximum matching fields to download; default 1')
+    parser.add_argument('--max-fields', '--max-sites', dest='max_fields', type=int, default=100,
+                        help='Maximum TOTAL sites per perturbation across all matching wells; default 100')
     parser.add_argument('--all-fields', action='store_true',
                         help='Download all selected fields across matching wells; overrides --max-fields')
     parser.add_argument('--dry-run', action='store_true',
@@ -51,16 +55,21 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--load-data-dir', type=Path, required=True, help='Root containing Batch/Plate/load_data.csv')
     parser.add_argument('--index-dir', type=Path, required=True, help='Directory for cached well annotations')
-    parser.add_argument('--low-percentile', type=float, default=1)
-    parser.add_argument('--high-percentile', type=float, default=99.8)
+    parser.add_argument('--imagej-cache-dir', type=Path, default=Path.home()/'.cache/descort/imagej',
+                        help='Cache for pinned ImageJ core, Orange Hot LUT, and compiled Java helper')
+    parser.add_argument('--imagej-jar', type=Path, help='Use an existing ImageJ core JAR instead of downloading the pinned core')
+    parser.add_argument('--orange-hot-lut', type=Path, help='Use an existing Fiji Orange Hot LUT')
+    parser.add_argument('--java-bin', default='java', help='Java 11+ executable with jdk.compiler')
+    parser.add_argument('--save-composite-tiff', action='store_true',
+                        help='Also retain an editable 16-bit five-channel TIFF with fixed LUTs/ranges and Max mode')
     parser.add_argument('--dpi', type=int, default=600,
                         help='PNG resolution metadata and montage rendering DPI; default 600. '
                              'Standalone channel/merged PNGs retain native image dimensions.')
     args = parser.parse_args()
     if args.compound and args.perturbation_type != 'compound':
         parser.error('--compound requires --perturbation-type compound')
-    if args.site < 1 or args.max_fields < 1 or not 0 <= args.low_percentile < args.high_percentile <= 100:
-        parser.error('Require site/max-fields >= 1 and 0 <= low < high <= 100')
+    if args.site < 1 or args.max_fields < 1:
+        parser.error('Require site/max-fields >= 1')
     if args.dpi < 1:
         parser.error('--dpi must be a positive integer')
     if not args.annotation.is_file():
@@ -74,6 +83,7 @@ def main():
     safe_gene = re.sub(r'[^A-Za-z0-9_.-]+', '_', args.compound or args.gene)
     output = args.output_dir / f'{safe_gene}_{args.perturbation_type}'
     output.mkdir(parents=True, exist_ok=True)
+    set_output_root(output)
     candidates.to_csv(output / 'matching_wells.csv', index=False)
     limit = None if args.all_fields else args.max_fields
     plan = []
@@ -112,14 +122,12 @@ def main():
     if args.dry_run:
         print(f'Dry run: no image downloads/rendering. Plan: {output / "download_plan.csv"}', flush=True)
         return
+    # Prepare the real renderer before downloading channel TIFFs. Dry run returns above.
+    args._imagej_runtime = prepare_imagej(args)
     completed = []
     for row, annotation, folder in plan:
         completed.append(render_field(row, annotation, folder, args))
-    (output / 'run_summary.json').write_text(json.dumps(dict(
-        gene=args.gene, compound=args.compound, perturbation_type=args.perturbation_type,
-        annotation_file=str(args.annotation.resolve()), matching_wells=len(candidates),
-        all_sites=args.all_sites, all_fields=args.all_fields,
-        completed_fields=completed), indent=2) + '\n')
+    pd.DataFrame(completed).to_csv(output / 'run_summary.csv', index=False)
     print(f'Success: {len(completed)} field(s); {len(candidates)} matching wells. Results: {output}', flush=True)
 
 

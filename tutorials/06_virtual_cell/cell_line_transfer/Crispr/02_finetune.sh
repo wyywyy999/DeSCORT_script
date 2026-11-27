@@ -12,13 +12,12 @@ set -euo pipefail
 # -------------------------------
 # Paths
 # -------------------------------
-experiment_name="${EXPERIMENT_NAME:-A549_all_genes_cell_line_transfer_50epochs}"
-default_train_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/06_vc/cell_line_transfer/A549/hit"
-train_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/06_vc/cell_line_transfer/A549/hit"
-output_dir="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/outputs/06_virtual_cell_cell_line_transfer_Crispr/output_dir"
+experiment_name="${EXPERIMENT_NAME:-A549_1000_genes_cell_line_transfer_3_epochs}"
+train_dataset_path="/fse/DC/CP_data/feature_data/Paper_MAD_unseen_data_generation_clip/few_shot_1.9w/shot_1000/HeLa_train_data/train_data"
+output_dir="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc/cell_line_transfer_few_shot_1.9w/${experiment_name}"
 deepspeed_config="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/other_model/DeSCORT/configs/deepspeed/zero2.json"
-default_pretrained_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc/unseen_gene/DeSCORT/A549_13k_5k_direct_mlm_mean1_dir1_marg01_3ep/models"
-pretrianed_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc/unseen_gene/DeSCORT/A549_13k_5k_direct_mlm_mean1_dir1_marg01_3ep/models"
+# pretrianed_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/foundation_model/DeSCORT_layernorm/models"
+pretrianed_model_path="/fse/DC/CP_data/feature_data/benchmark_MAD_output/All_MAD_model/paper_model/06_vc/cell_line_transfer_few_shot_1.9w/A549_0_genes_cell_line_transfer_3_epochs/models"
 index2esm2_pkl="/fse/home/wangyongyan/Project/CellPainting/DeSCORT/common_files/ESM2_files/Index2ESM2_pert_features_with_nontargeting_19791.pkl"
 
 # Dataset column used to construct same-gene batches.
@@ -28,7 +27,7 @@ gene_column="Perturb_Gene"
 # Distributed launch settings
 # -------------------------------
 # Exactly two GPUs are used by default. Override with GPU_IDS only when needed.
-gpu_ids="${GPU_IDS:-0,7}"
+gpu_ids="${GPU_IDS:-2,6}"
 deepspeed_bin="${DEEPSPEED_BIN:-deepspeed}"
 
 # -------------------------------
@@ -111,7 +110,7 @@ TRAINPARAMS=(
     --report_to tensorboard
     --logging_steps 10
     --gradient_accumulation_steps "${GRADIENT_ACCUMULATION_STEPS:-1}"
-    --num_train_epochs "${EPOCHS:-50}"
+    --num_train_epochs "${EPOCHS:-3}"
     --per_device_train_batch_size "${PER_DEVICE_TRAIN_BATCH_SIZE:-64}"
     --learning_rate "${LEARNING_RATE:-2e-4}"
     --lr_scheduler_type cosine

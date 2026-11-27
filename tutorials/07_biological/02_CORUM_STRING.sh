@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Common hit genes -> PCA -> L2 normalization -> subtract nonedge similarity background.
+# Full analysis exports only Figure 1 (CORUM distribution) and Figure 2 (STRING line).
 # To redraw only a saved CORUM distribution, pass --stage corum-plot and set
 # OUTPUT_DIR to the existing dataset result directory (containing results/).
 # Use --stage string-plot to redraw the STRING line in fixed [-1, 1] intervals.

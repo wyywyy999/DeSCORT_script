@@ -203,7 +203,9 @@ def main():
 
     # ---- Filter by plate list ----
     if need_plate_list is not None:
-        data_list = list({
+        # Control sampling uses row positions: stable plate order is required
+        # for separate activity runs with the same seed to use the same wells.
+        data_list = sorted({
             file for file in data_list
             for need_plate in need_plate_list
             if need_plate in str(file)

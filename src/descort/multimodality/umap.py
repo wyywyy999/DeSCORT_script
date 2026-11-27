@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Cross-modality profiles, cosine rankings and UMAP for model and/or original data.
 
-Configure inputs and analysis parameters in 06_umap.sh. Each input is analyzed
+Configure inputs and analysis parameters in 05_umap.sh. Each input is analyzed
 independently; model and original UMAP coordinate systems are not aligned.
 """
 from pathlib import Path
+from .output import compact_json, figure_stem, qa_directory
 import argparse
 import json
 import os
@@ -535,9 +536,7 @@ def analyze_profiles(kind, entries, features, profiles, manifest, aggregation_au
         "controls_in_ranking": True,
         "top_genes": top_genes,
     }
-    (RESULTS / f"summary_{REPRESENTATION}.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    compact_json(RESULTS / f"summary_{REPRESENTATION}.json", summary, required=True)
     print(json.dumps({k: v for k, v in summary.items() if k != "top_genes"}, indent=2))
 
 
@@ -557,6 +556,13 @@ def plot_top_targets_umap(coordinates, selected_genes, args, representation):
     for gene in selected_genes:
         if gene.strip().lower() in CONTROL_NAMES:
             colors[gene] = '#E69F00'
+    # Opaque RGB colors reproduce the white-background appearance without
+    # transparency stacking or raster-image masks when imported into Illustrator.
+    def on_white(color, opacity):
+        return tuple(1. - opacity + opacity * np.asarray(mpl.colors.to_rgb(color)))
+    colors = {gene: on_white(color, .95) for gene, color in colors.items()}
+    control_color = on_white('#E69F00', .98)
+    marker_edge = on_white('#26343A', .95)
     # scatter sizes are pt squared; increase the selected marker's linear size by 3 pt.
     selected_area = (np.sqrt(args.point_area) + 3.) ** 2
     fig, ax = plt.subplots(figsize=(7.2, 8.2), dpi=args.dpi)
@@ -564,21 +570,23 @@ def plot_top_targets_umap(coordinates, selected_genes, args, representation):
         member = coordinates.Metadata_All_Modality.eq(modality)
         background = coordinates.loc[member & ~selected & ~control]
         ax.scatter(background.UMAP1, background.UMAP2, marker=markers[modality],
-                   s=args.point_area, c='#C9CDD0', alpha=.47, linewidths=0, rasterized=True, zorder=1)
+                   s=args.point_area, color=on_white('#C9CDD0', .47), alpha=1.,
+                   linewidths=0, rasterized=False, zorder=1)
         controls = coordinates.loc[member & control & ~selected]
         ax.scatter(controls.UMAP1, controls.UMAP2, marker=markers[modality],
-                   s=args.point_area, c='#E69F00', edgecolors='#26343A', linewidths=.42, alpha=.98, zorder=4)
+                   s=args.point_area, color=control_color, edgecolors=marker_edge,
+                   linewidths=.42, alpha=1., rasterized=False, zorder=4)
         foreground = coordinates.loc[member & selected]
         ax.scatter(foreground.UMAP1, foreground.UMAP2, marker=markers[modality],
                    s=selected_area, c=[colors[g] for g in foreground.Metadata_Treatment],
-                   edgecolors='#26343A', linewidths=.42, alpha=.95, zorder=5)
+                   edgecolors=marker_edge, linewidths=.42, alpha=1., rasterized=False, zorder=5)
     modality_handles = [Line2D([], [], marker=markers[m], linestyle='none', label=m,
                         markerfacecolor='#7F888D', markeredgecolor='none', markersize=6) for m in MODALITIES]
     fig.legend(handles=modality_handles, loc='upper center', bbox_to_anchor=(.53,.245),
                ncol=3, fontsize=8, frameon=False)
-    gene_handles = [Line2D([], [], marker='o', linestyle='none', label=f'{i+1}  {gene}',
-                    markerfacecolor=colors[gene], markeredgecolor='#26343A',
-                    markeredgewidth=.3, markersize=6) for i,gene in enumerate(selected_genes)]
+    gene_handles = [Line2D([], [], marker='o', linestyle='none', label=gene,
+                    markerfacecolor=colors[gene], markeredgecolor=marker_edge,
+                    markeredgewidth=.3, markersize=6) for gene in selected_genes]
     fig.legend(handles=gene_handles, title='Top 10 pairs', loc='upper center',
                bbox_to_anchor=(.53,.19), ncol=5, fontsize=8, title_fontsize=9, frameon=False)
     ax.set(xlabel='UMAP1', ylabel='UMAP2')
@@ -614,6 +622,7 @@ def save_umap_figure(fig, stem, args, kind):
                 require_panel_labels=False,
                 strict=True,
             )
+            stem = figure_stem(stem)
             for extension in dict.fromkeys(args.figure_formats):
                 options = {"bbox_inches": "tight"}
                 if extension in {"png", "tiff"}:
@@ -668,11 +677,11 @@ def compare_results(completed, args):
         pd.DataFrame([dict(input_kind=k, **{key: value for key, value in completed[k][0].items()
                       if key != "input_kind" and isinstance(value, (str, int, float, bool))})
                       for k in completed]).to_csv(comparison_dir / 'run_summary.csv', index=False)
-        (comparison_dir / 'comparison_audit.json').write_text(json.dumps({
+        compact_json(comparison_dir / 'comparison_audit.json', {
             'profiles_match': bool(membership['_merge'].eq('both').all()),
             'matched_profile_counts': membership['_merge'].value_counts().to_dict(),
             'pair_identities_match': bool(pair_comparison['_merge'].eq('both').all()),
             'note': 'Each input has its own PCA and UMAP. Coordinates are not aligned. '
                     'All unmatched identities are retained in audit tables; missing metrics remain empty. '
                     'Gene deltas are descriptive; check pair membership before interpreting differences.'
-        }, indent=2))
+        }, required=False)

@@ -5,6 +5,7 @@ Configure all paths and run options in 06_compare.sh. The pooled-profile and
 time-stratified retrieval analyses intentionally retain separate definitions.
 """
 from pathlib import Path
+from .output import compact_json, figure_stem, qa_directory
 import json
 import os
 import re
@@ -34,6 +35,10 @@ MODALITIES = ("Compound", "Crispr", "Orf")
 CONTROL_NAMES = {"nontargeting", "non-targeting", "control", "ctrl", "dmso"}
 CRISPR_GUIDE = "Metadata_Target_Sequence"
 PROFILE_KEYS = ["Metadata_All_Modality", "Metadata_Treatment", "Metadata_Pert_IName"]
+
+# Shared method colors and fill opacity, matching the Figure 1 boxes and legend.
+METHOD_COLORS = {"DeSCORT": "#BC3C28", "Original": "#0072B5"}
+METHOD_FILL_ALPHA = 0.85
 
 
 def _read_wells(data_dir: Path):
@@ -244,10 +249,77 @@ def style_profile_comparison_axis(fig, ax, title, ylabel):
     ax.set_axisbelow(True)
 
 
+def paired_observation_distances(compound_pairs):
+    """Keep each noncontrol compound–target pair; count CRISPR–ORF once per gene."""
+    frames = []
+    noncontrol = compound_pairs.loc[~compound_pairs.is_control].copy()
+    for metric, field in [('Compound–Crispr', 'Distance_to_CRISPR'),
+                          ('Compound–Orf', 'Distance_to_ORF'),
+                          ('Crispr–Orf', 'Distance_CRISPR_ORF')]:
+        frame = noncontrol if metric.startswith('Compound') else noncontrol.drop_duplicates('Gene')
+        selected = frame[['Gene', 'Compound', f'{field}_DeSCORT', f'{field}_Original']].rename(
+            columns={f'{field}_DeSCORT': 'DeSCORT', f'{field}_Original': 'Original'}).copy()
+        selected['metric'] = metric
+        selected['source_profile'] = selected.Compound if metric.startswith('Compound') else selected.Gene
+        frames.append(selected)
+    return pd.concat(frames, ignore_index=True)
+
+
+def true_target_retrieval_per_query(vectors_by_method, analysis_genes):
+    """Rank each observed source profile among the same noncontrol gene targets."""
+    genes = sorted(analysis_genes)
+    rows = []
+    for method, frame in vectors_by_method.items():
+        vector_columns = [column for column in frame if column.startswith('axis_')]
+        vectors = frame[vector_columns].to_numpy(dtype=float)
+        norms = np.linalg.norm(vectors, axis=1)
+        if not vector_columns or not np.isfinite(vectors).all() or (norms <= 1e-12).any():
+            raise ValueError('Invalid cached analysis vectors')
+        unit = vectors / norms[:, None]
+        distances = np.clip(1 - unit @ unit.T, 0, 2)
+        index = {tuple(row): i for i, row in enumerate(frame[PROFILE_KEYS].to_numpy())}
+        if len(index) != len(frame):
+            raise ValueError('Duplicate profile identity')
+        for metric, source, target in [('Compound–Crispr', 'Compound', 'Crispr'),
+                                        ('Compound–Orf', 'Compound', 'Orf'),
+                                        ('Crispr–Orf', 'Crispr', 'Orf')]:
+            targets = [index[(target, gene, gene)] for gene in genes]
+            sources = frame.loc[frame.Metadata_All_Modality.eq(source) & frame.Metadata_Treatment.isin(genes)]
+            sources = sources.sort_values(['Metadata_Treatment', 'Metadata_Pert_IName'])
+            for row_index, row in sources.iterrows():
+                gene = row.Metadata_Treatment
+                rank = float(rankdata(distances[row_index, targets], method='average')[genes.index(gene)])
+                rows.append(dict(method=method, metric=metric, Gene=gene,
+                    source_profile=row.Metadata_Pert_IName, mean_target_rank=rank, MRR=1 / rank,
+                    Hit_at_1=float(rank <= 1), Hit_at_5=float(rank <= 5),
+                    Hit_at_10=float(rank <= 10), Hit_at_20=float(rank <= 20),
+                    n_candidate_targets=len(genes)))
+    result = pd.DataFrame(rows)
+    if result.duplicated(['method', 'metric', 'Gene', 'source_profile']).any():
+        raise ValueError('Duplicate retrieval query')
+    identities = ['metric', 'Gene', 'source_profile']
+    a = result.loc[result.method.eq('DeSCORT'), identities].reset_index(drop=True)
+    b = result.loc[result.method.eq('Original'), identities].reset_index(drop=True)
+    pd.testing.assert_frame_equal(a, b)
+    return result
+
+
+def retrieval_query_summary(retrieval):
+    metrics = ['MRR', 'Hit_at_1', 'Hit_at_5', 'Hit_at_10', 'Hit_at_20', 'mean_target_rank']
+    grouped = retrieval.groupby(['method', 'metric'])
+    result = grouped[metrics].mean()
+    result['n_queries'] = grouped.size()
+    result['n_genes'] = grouped.Gene.nunique()
+    result['n_candidate_targets'] = grouped.n_candidate_targets.first()
+    result['unit'] = ['compound–target pair' if metric.startswith('Compound') else 'gene'
+                      for _, metric in result.index]
+    return result.reset_index()
+
+
 def plot_paired_gene_distance_distributions(table, args):
     """Plot the three modality pairs, without the three-pair mean category."""
     metrics = ["Compound–Crispr", "Compound–Orf", "Crispr–Orf"]
-    colors = {"DeSCORT": "#BC3C28", "Original": "#0072B5"}
+    colors = METHOD_COLORS
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=args.dpi)
     for j, metric in enumerate(metrics):
         frame = table.loc[table.metric.eq(metric)].sort_values("Gene")
@@ -257,18 +329,26 @@ def plot_paired_gene_distance_distributions(table, args):
                 showfliers=False, medianprops={"color": "black", "linewidth": 1.1},
                 whiskerprops={"color": "#303B40", "linewidth": .8},
                 capprops={"color": "#303B40", "linewidth": .8})
-            boxes["boxes"][0].set(facecolor=colors[method], alpha=.85, edgecolor="#303B40", linewidth=.8)
+            boxes["boxes"][0].set(facecolor=colors[method], alpha=METHOD_FILL_ALPHA, edgecolor="#303B40", linewidth=.8)
+            # Draw fill below observations and redraw the outline above them.
+            for line in boxes["whiskers"] + boxes["caps"] + boxes["medians"]:
+                line.set_zorder(3)
+            outline = boxes["boxes"][0]
+            ax.add_patch(mpl.patches.PathPatch(
+                outline.get_path(), transform=outline.get_transform(),
+                facecolor="none", edgecolor="#303B40", linewidth=.8, zorder=3))
             jitter = (np.mod((np.arange(len(values)) + .5) * .61803398875, 1) - .5) * .18
-            ax.scatter(position + jitter, values, s=6, c=colors[method], alpha=.25,
-                       linewidths=0, rasterized=True, zorder=3)
+            # Keep individual RGB vector markers editable in PDF/Illustrator.
+            ax.scatter(position + jitter, values, s=11, c=colors[method], alpha=.35,
+                       linewidths=0, rasterized=False, zorder=2.5)
             ax.scatter([position], [values.mean()], marker="D", s=21, color=colors[method],
                        edgecolors="black", linewidths=.5, zorder=4)
-    ax.set_xticks(np.arange(3), [metric.replace("Compound–", "Compound–\n") for metric in metrics])
+    ax.set_xticks(np.arange(3), [metric + f"\n(n={int(table.metric.eq(metric).sum())})" for metric in metrics])
     ax.set_ylim(0, 2)
     style_profile_comparison_axis(fig, ax,
-        f"Matched cross-modality distances (n={table.Gene.nunique()} genes)",
-        "Cosine distance (lower = closer)")
-    ax.legend(handles=[Patch(facecolor=colors[method], alpha=.85, label=method) for method in colors],
+        "Matched cross-modality distances",
+        "Cosine distance")
+    ax.legend(handles=[Patch(facecolor=colors[method], alpha=METHOD_FILL_ALPHA, label=method) for method in colors],
               loc="lower center", bbox_to_anchor=(.5, 1.01), ncol=2, fontsize=8, frameon=False)
     return fig
 
@@ -308,6 +388,61 @@ def prepare_top_k_overlap(gene_distances, args):
     return plot_top_k_overlap(curves, args, "Model–Original top-k ranking agreement"), curves
 
 
+
+def prepare_pair_top_k_overlap(pairs_by_method, args):
+    """Rank individual matched pairs; never average compounds sharing a target gene."""
+    definitions = {
+        'Compound–CRISPR': ('Distance_to_CRISPR', ['Gene', 'Compound', 'Crispr'], 'compound_crispr_pair'),
+        'Compound–ORF': ('Distance_to_ORF', ['Gene', 'Compound', 'Orf'], 'compound_orf_pair'),
+        'CRISPR–ORF': ('Distance_CRISPR_ORF', ['Gene', 'Crispr', 'Orf'], 'crispr_orf_pair'),
+    }
+    curve_parts, rank_parts = [], []
+    for label, (distance_column, identity_columns, unit) in definitions.items():
+        rankings, identities = {}, {}
+        for method in ['DeSCORT', 'Original']:
+            frame = pairs_by_method[method].copy()
+            frame = frame.loc[~frame.Gene.astype(str).str.strip().str.lower().isin(CONTROL_NAMES)]
+            if not np.isfinite(frame[distance_column]).all():
+                raise ValueError(f'Nonfinite pair distances: {method}, {label}')
+            if unit == 'crispr_orf_pair':
+                # The same CRISPR–ORF pair is repeated once per compound in the source table.
+                for gene, group in frame.groupby('Gene'):
+                    if group[distance_column].max() - group[distance_column].min() > 1e-7:
+                        raise ValueError(f'Inconsistent repeated CRISPR–ORF distances: {method}/{gene}')
+                frame = frame.drop_duplicates(identity_columns).copy()
+            if frame.duplicated(identity_columns).any():
+                raise ValueError(f'Duplicate matched pair identities: {method}, {label}')
+            frame['item_id'] = [json.dumps([str(value) for value in identity], ensure_ascii=False,
+                                           separators=(',', ':'))
+                                for identity in frame[identity_columns].itertuples(index=False, name=None)]
+            ranked = frame.sort_values([distance_column, *identity_columns], kind='stable').copy()
+            rankings[method] = ranked.item_id.tolist()
+            identities[method] = set(rankings[method])
+            ranked['rank'] = np.arange(1, len(ranked) + 1)
+            ranked['method'], ranked['comparison'], ranked['ranking_unit'] = method, label, unit
+            ranked['cosine_distance'] = ranked[distance_column]
+            ranked['cosine_similarity'] = 1. - ranked[distance_column]
+            rank_parts.append(ranked[['method', 'comparison', 'ranking_unit', 'rank',
+                                     *identity_columns, 'item_id', 'cosine_distance', 'cosine_similarity']])
+        if identities['DeSCORT'] != identities['Original']:
+            raise ValueError(f'Model and Original have different matched pair universes: {label}')
+        # Each modality pair has its own universe (302 compound pairs versus 160 gene pairs).
+        curve = calculate_top_k_overlap(rankings, [(label, 'DeSCORT', 'Original')],
+                                        args.overlap_curve_step, args.overlap_curve_max)
+        curve = curve.rename(columns={'shared_genes': 'shared_items'})
+        curve['ranking_unit'] = unit
+        curve_parts.append(curve)
+    curves = pd.concat(curve_parts, ignore_index=True)
+    rank_table = pd.concat(rank_parts, ignore_index=True)
+    fig = plot_top_k_overlap(curves, args, 'Model–Original top-k pair-ranking agreement')
+    fig.axes[0].set_xlabel('Top-k pair list size', fontsize=8)
+    handles, labels = fig.axes[0].get_legend_handles_labels()
+    counts = curves.groupby('comparison', sort=False).universe_n.first().to_dict()
+    fig.axes[0].legend(handles, [f'{label} (n={counts[label]})' for label in labels],
+        loc='lower center', bbox_to_anchor=(.5, 1.01), ncol=3, fontsize=8, frameon=False)
+    return fig, curves, rank_table
+
+
 def run_comparison(args):
     MODEL_EPOCHS = args.model_epochs
     REPRESENTATION = f'PCA{args.pca_variance * 100:g}'
@@ -315,7 +450,8 @@ def run_comparison(args):
     MODEL_DATA_DIR = args.model_data_dir
     INPUTS = {'DeSCORT': args.model_profiles_dir or args.model_data_dir,
               'Original': args.original_profiles_dir}
-    RESULTS, FIGURES, QA = (ROOT / x for x in ('results', 'figures', 'qa'))
+    RESULTS, FIGURES = (ROOT / x for x in ('results', 'figures'))
+    QA = qa_directory()
     for directory in (RESULTS, FIGURES, QA):
         directory.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(args.qa_tools_dir))
@@ -330,7 +466,7 @@ def run_comparison(args):
     DISTANCE_METRICS = PAIRS + [MEAN3]
     RANK_CRITERIA = ['Closest Compound–Crispr', 'Mean Compound–Crispr', 'Mean Compound–Orf', 'Crispr–Orf', 'Three-pair mean']
     MAIN_CRITERIA = ['Closest Compound–Crispr', 'Mean Compound–Orf', 'Three-pair mean']
-    COLORS = {'DeSCORT': '#BC3C28', 'Original': '#0072B5'}
+    COLORS = METHOD_COLORS
     FIGURE_LOG = []
 
     def control_mask(values):
@@ -646,59 +782,30 @@ def run_comparison(args):
         # Batch export: no interactive display.
         plt.close(fig)
 
-    overlap_fig, pair_overlap_curves = prepare_top_k_overlap(gene_distance_table, args)
+    overlap_fig, pair_overlap_curves, pair_rankings = prepare_pair_top_k_overlap(pairs_by_method, args)
     overlap_stem = f"top_k_overlap_curves_pca{args.pca_variance * 100:g}"
     pair_overlap_curves.to_csv(RESULTS / f"{overlap_stem}.csv", index=False)
+    pair_rankings.to_csv(RESULTS / f"{overlap_stem}_pair_rankings.csv", index=False)
     save_figure(overlap_fig, overlap_stem)
 
     def short_label(metric):
         return metric.replace('Compound–', 'Compound–\n').replace('Three-pair mean', 'Three-pair\nmean')
 
-    fig = plot_paired_gene_distance_distributions(primary, args)
+    observation_distances = paired_observation_distances(compound_pairs)
+    observation_distances.to_csv(RESULTS / 'paired_observation_distances.csv', index=False)
+    fig = plot_paired_gene_distance_distributions(observation_distances, args)
     save_figure(fig, 'figure1_paired_gene_distance_distributions')
-    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.8), dpi=300, constrained_layout=True)
-    for i, (ax, pair) in enumerate(zip(axes, PAIRS)):
-        frame = primary.loc[primary.metric.eq(pair)]
-        ax.scatter(frame.Original, frame.DeSCORT, s=8, color='#527B8D', alpha=0.55, linewidths=0, rasterized=True)
-        ax.plot([0, 2], [0, 2], color='#A6ADB0', linewidth=0.8, zorder=0)
-        ax.set(xlim=(0, 2), ylim=(0, 2), xticks=[0, 1, 2], yticks=[0, 1, 2], xlabel='Original distance', ylabel='DeSCORT distance')
-        ax.set_title(pair, fontsize=8, pad=7)
-        ax.text(0.025, 0.98, chr(97 + i), transform=ax.transAxes, weight='bold', fontsize=9, va='top')
-    save_figure(fig, 'figure2_paired_distance_scatter', multi=True)
 
-    fig, ax = plt.subplots(figsize=(7.2, 3.9), dpi=300)
-    for method, offset in [('DeSCORT', -0.18), ('Original', 0.18)]:
-        means, lows, highs = [], [], []
-        for index, pair in enumerate(PAIRS):
-            values = retrieval.loc[retrieval.method.eq(method) & retrieval.metric.eq(pair), 'MRR'].to_numpy()
-            mean, ci = values.mean(), bootstrap_mean(values, SEED + index)
-            means.append(mean); lows.append(mean - ci[0]); highs.append(ci[1] - mean)
-        ax.bar(np.arange(3) + offset, means, width=0.32, color=COLORS[method], alpha=0.75, label=method)
-        ax.errorbar(np.arange(3) + offset, means, yerr=[lows, highs], fmt='none', color='#26323A', capsize=3, linewidth=0.8)
-    chance_mrr = (1 / np.arange(1, len(analysis_genes) + 1)).sum() / len(analysis_genes)
-    ax.axhline(chance_mrr, color='#7E8A90', linewidth=0.9, label='Uniform-random rank')
-    ax.set_xticks(np.arange(3), [short_label(x) for x in PAIRS])
-    ax.set_ylabel('Mean reciprocal target rank (higher = better)')
-    ax.set_title(f'True-target retrieval ({len(analysis_genes)} candidate genes)', fontsize=10, weight='bold', pad=28)
-    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=7)
-    ax.set_ylim(bottom=0)
-    ax.grid(axis='y', color='#E7EBEE', linewidth=0.5); ax.set_axisbelow(True)
-    fig.tight_layout()
+    query_vectors = {method: pd.concat([profiles[PROFILE_KEYS],
+        pd.DataFrame(vectors_by_method[method], columns=[f'axis_{i}' for i in range(vectors_by_method[method].shape[1])])], axis=1)
+        for method, profiles in profiles_by_method.items()}
+    query_retrieval = true_target_retrieval_per_query(query_vectors, analysis_genes)
+    query_retrieval.to_csv(RESULTS / 'true_target_retrieval_per_query.csv', index=False)
+    retrieval_query_summary(query_retrieval).to_csv(RESULTS / 'true_target_retrieval_query_summary.csv', index=False)
+    fig = plot_profile_mrr(query_retrieval, args)
     save_figure(fig, 'figure3_true_target_retrieval_MRR')
-    FIGURE_LOG.append(str(plot_profile_hits(retrieval, ROOT, args)))
+    FIGURE_LOG.extend(str(path) for path in plot_profile_hits(query_retrieval, ROOT, args))
 
-    fig, ax = plt.subplots(figsize=(7.2, 3.7), dpi=300)
-    for k, offset, color in [(TOP_K[0], -0.18, '#507C91'), (TOP_K[1], 0.18, '#89B8B0')]:
-        frame = overlaps.loc[overlaps.scope.eq('perturbations_only') & overlaps.top_k.eq(k)].set_index('criterion').loc[MAIN_CRITERIA]
-        ax.bar(np.arange(3) + offset, frame.overlap_fraction, width=0.32, color=color, label=f'Top {k}')
-    ax.set_xticks(np.arange(3), ['Closest\nCompound–Crispr', 'Mean\nCompound–Orf', 'Three-pair\nmean'])
-    ax.set_ylim(0, 1)
-    ax.set_ylabel('Shared genes / top-k list size')
-    ax.set_title('DeSCORT–Original ranking overlap', fontsize=10, weight='bold', pad=27)
-    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1.01), ncol=2, fontsize=8)
-    ax.grid(axis='y', color='#E7EBEE', linewidth=0.5); ax.set_axisbelow(True)
-    fig.tight_layout()
-    save_figure(fig, 'figure5_top20_top50_overlap')
     changes = primary.loc[primary.metric.eq(MEAN3)].sort_values('improvement_Original_minus_DeSCORT', ascending=False)
     changes.to_csv(RESULTS / 'three_pair_mean_gene_changes.csv', index=False)
     examples = pd.concat([changes.head(10).assign(selection='largest_Original_minus_DeSCORT_difference'),
@@ -707,8 +814,6 @@ def run_comparison(args):
     # Follow the reference notebook's exact d<1 / d>1 convention. These labels
     # describe positive/negative cosine similarity in the current PCA95 spaces;
     # they do not measure gene-expression changes. d==1 is retained as neutral.
-    from matplotlib_venn import venn2
-
     UP_DOWN_THRESHOLD = 1.0
     UP_DOWN_MAIN_PAIR = 'Compound–Crispr'
     UP_DOWN_MAIN_SCOPE = 'including_control'  # Matches the reference's full pair set.
@@ -867,38 +972,6 @@ def run_comparison(args):
     print(sign_summary.loc[sign_summary.analysis_level.eq('pair') & sign_summary.scope.eq('including_control') &
         sign_summary.sign.ne('neutral'), ['metric', 'sign', 'universe_n', 'DeSCORT_count', 'Original_count', 'intersection_n', 'jaccard']].to_string(index=False))
 
-    main_sign_pairs = up_down_classification.loc[up_down_classification.analysis_level.eq('pair') &
-                                               up_down_classification.metric.eq(UP_DOWN_MAIN_PAIR)].copy()
-    if UP_DOWN_MAIN_SCOPE == 'perturbations_only':
-        main_sign_pairs = main_sign_pairs.loc[~main_sign_pairs.is_control]
-    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.6), dpi=300, constrained_layout=True)
-    for index, (ax, sign) in enumerate(zip(axes, ('up', 'down'))):
-        sets = [set(main_sign_pairs.loc[main_sign_pairs[f'sign_{m}'].eq(sign), 'entity_id']) for m in INPUTS]
-        venn = venn2(sets, set_labels=None, set_colors=tuple(COLORS.values()), alpha=0.55, ax=ax)
-        for label in list(venn.set_labels or []) + list(venn.subset_labels or []):
-            if label is not None:
-                label.set_fontsize(8)
-        for subset, count in [('10', len(sets[0] - sets[1])), ('01', len(sets[1] - sets[0])), ('11', len(sets[0] & sets[1]))]:
-            label = venn.get_label_by_id(subset)
-            if label is not None and count == 0:
-                label.set_visible(False)
-            elif label is not None and subset in ('10', '01') and count / max(1, len(sets[0] | sets[1])) < 0.06:
-                # Thin exclusive regions cannot fit a readable count inside.
-                # Place the count outside the circles and connect to its true region.
-                anchor = label.get_position()
-                label.set_visible(False)
-                side = -1 if subset == '10' else 1
-                ax.annotate(str(count), xy=anchor, xytext=(side * 0.83, 0.16),
-                            ha='center', va='bottom', fontsize=8,
-                            arrowprops={'arrowstyle': '-', 'color': '#555555', 'linewidth': 0.7})
-        for x, method, members in zip((0.25, 0.75), INPUTS, sets):
-            ax.text(x, -0.02, f'{method} (n={len(members)})', transform=ax.transAxes, ha='center', va='top', fontsize=7)
-        ax.set_xlim(-1.1, 1.1); ax.set_ylim(-0.85, 0.85); ax.set_aspect('equal', adjustable='box')
-        ax.set_title(f'{sign.capitalize()} (distance {"<" if sign == "up" else ">"} {UP_DOWN_THRESHOLD:g})', fontsize=9, pad=8)
-        ax.text(0.025, 0.98, chr(97 + index), transform=ax.transAxes, fontsize=9, weight='bold', va='top')
-    fig.suptitle(f'Compound–Crispr sign overlap ({len(main_sign_pairs)} matched pairs)', fontsize=10, weight='bold')
-    save_figure(fig, 'figure6_up_down_compound_crispr_venn', multi=True)
-
     def markdown_table(frame, columns):
         out = frame[columns].copy()
         for column in out:
@@ -920,22 +993,22 @@ def run_comparison(args):
         markdown_table(profile_audit.loc[profile_audit.well_count_difference_Original_minus_DeSCORT.ne(0)],
             ['Metadata_All_Modality', 'Metadata_Treatment', 'n_input_wells_DeSCORT', 'n_input_wells_Original',
              'well_count_difference_Original_minus_DeSCORT']),
-        '## 匹配距离与特异性',
+        '## 基因级匹配距离与特异性（辅助统计，非 Figure 1 的观测分布）',
         '同基因多个 Compound 先取均值，每个非对照基因等权。匹配距离越小越近；background_gap=全部错配靶点平均距离−匹配距离，越大越好。',
         markdown_table(distance_stats, ['metric', 'mean_DeSCORT', 'mean_Original', 'mean_improvement', 'q_BH']),
         markdown_table(gap_stats, ['metric', 'mean_DeSCORT', 'mean_Original', 'mean_improvement', 'q_BH']),
         '## 聚合 profile 的 MRR / Hit',
         f'候选是 {len(analysis_genes)} 个非对照基因，正确靶点并列采用平均名次。'
-        '先对每个 Compound 的正确基因计算 1/rank 与 Hit，再在同基因内平均、跨基因等权。'
+        '对每个 Compound–target 配对直接计算 1/rank 与 Hit 并等权汇总，不在基因内平均；CRISPR–ORF 每基因一次。'
         '分别分析 Compound→CRISPR、Compound→ORF、CRISPR→ORF。',
-        markdown_table(retrieval_summary, ['method', 'metric', 'n_genes', 'MRR', 'Hit_at_1', 'Hit_at_5', 'Hit_at_10', 'Hit_at_20']),
+        markdown_table(retrieval_query_summary(query_retrieval), ['method', 'metric', 'n_queries', 'n_genes', 'MRR', 'Hit_at_1', 'Hit_at_5', 'Hit_at_10', 'Hit_at_20']),
         '## 排名重合与余弦方向',
         '保存全部排名、Top-k 交集及随机集合期望、排名相关和距离变化两端的基因例子。'
         'up/down 分别表示余弦距离小于/大于 1，等于 1 单列；不是基因表达上调/下调。'
         'up/down 同时保存含对照和去对照、配对级和基因均值级、交集成员和类别转换。',
         '## 统计与局限',
-        f'双侧基因配对 Wilcoxon；距离、背景 gap、MRR 为独立 BH 检验族。'
-        f'均值差和 MRR 的区间使用 {BOOTSTRAPS} 次观察基因 bootstrap 的百分位 95% CI；'
+        f'保留的基因级辅助表使用双侧基因配对 Wilcoxon；距离、背景 gap、MRR 为独立 BH 检验族。'
+        f'Figure 3/4 使用 {BOOTSTRAPS} 次观测单位 bootstrap 的百分位 95% CI；基因级辅助表仍按基因重采样。'
         '它不是独立培养或训练重复的置信区间。箱线图显示 Q1–Q3、中位数、1.5 IQR 内须，点为所有观察单位。'
         '未使用 UMAP 距离，不将较小绝对距离直接视为更准确的生物关系。结果仅作复用训练数据的探索性比较。',
         '## 图形',
@@ -943,6 +1016,7 @@ def run_comparison(args):
     for image in FIGURE_LOG:
         prefix = '' if Path(image).suffix.lower() == '.pdf' else '!'
         report.extend([f'### {Path(image).stem}', f'{prefix}[{Path(image).stem}](figures/{Path(image).name})'])
+    report.insert(1, 'Figure 1、3、4 按原始观测等权：Compound–CRISPR 和 Compound–ORF 不在基因内取平均；CRISPR–ORF 每基因一次。样本量见图中 n；MRR/Hit 候选靶标仍为非对照基因。检索结果见 true_target_retrieval_per_query.csv 和 true_target_retrieval_query_summary.csv；旧 per_gene 表及其他基因级分析保留其原定义。误差棒为对观测单位重采样的 95% bootstrap CI。')
     (ROOT / 'REPORT_zh.md').write_text('\n\n'.join(report) + '\n', encoding='utf-8')
     manifest = {'n_noncontrol_genes': len(analysis_genes), 'n_labels_including_control': len(all_genes),
                 'n_matched_compound_pairs': len(compound_pairs), 'top_k': list(TOP_K), 'bootstrap_iterations': BOOTSTRAPS,
@@ -950,13 +1024,14 @@ def run_comparison(args):
                 'model_data_dir': str(MODEL_DATA_DIR), 'original_data_dir': str(INPUTS['Original']),
                 'input_profile_sha256': input_hashes,
                 'input_aggregation': {m: source_summaries[m]['aggregation'] for m in INPUTS},
+                'figure_1_3_4_units': {'Compound–Crispr': 'compound–target pair', 'Compound–Orf': 'compound–target pair', 'Crispr–Orf': 'gene'},
                 'seed': SEED, 'comparison_unit': 'gene; equal-weight compound means inside each gene',
                 'figure_formats': list(dict.fromkeys(getattr(args, 'figure_formats', ['png', 'pdf']))),
                 'up_down_threshold': UP_DOWN_THRESHOLD, 'up_down_main_scope': UP_DOWN_MAIN_SCOPE,
                 'up_down_definition': 'up: cosine distance<1; down: distance>1; neutral: distance==1',
                 'python_version': platform.python_version(), 'numpy_version': np.__version__, 'pandas_version': pd.__version__,
                 'scipy_version': scipy.__version__, 'sklearn_version': sklearn.__version__, 'figures': [Path(p).name for p in FIGURE_LOG]}
-    (RESULTS / 'analysis_manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')
+    compact_json(RESULTS / 'analysis_manifest.json', manifest, required=False)
     print('Analysis complete. Figures:', len(FIGURE_LOG), 'Report:', ROOT / 'REPORT_zh.md')
 
 
@@ -986,66 +1061,284 @@ def load_profile_bundle(directory, method):
 
 
 
-def plot_profile_hits(retrieval, root, args):
-    """Plot existing per-gene Hit@K with the same weighting as pooled MRR."""
-    sys.path.insert(0, str(args.qa_tools_dir))
-    from audit_panel_alignment import require_matplotlib_panel_alignment
-    methods = ['DeSCORT', 'Original']
+def plot_profile_mrr(retrieval, args):
+    """Mean MRR and query-bootstrap 95% CIs without averaging compounds per gene."""
     pairs = ['Compound–Crispr', 'Compound–Orf', 'Crispr–Orf']
-    colors = {'DeSCORT': '#BC3C28', 'Original': '#0072B5'}
-    if retrieval.duplicated(['method', 'metric', 'Gene']).any():
-        raise ValueError('Duplicate per-gene retrieval identity')
+    counts = retrieval.n_candidate_targets.unique()
+    if len(counts) != 1:
+        raise ValueError('Inconsistent retrieval candidate counts')
+    candidates = int(counts[0])
+    test_rows = []
+    for pair in pairs:
+        # Collapse compounds within each gene for inference, retaining matched genes.
+        paired = retrieval.loc[retrieval.metric.eq(pair)].groupby(
+            ['Gene', 'method']).MRR.mean().unstack('method')
+        if paired[['DeSCORT', 'Original']].isna().any().any():
+            raise ValueError('Unmatched genes in MRR test')
+        delta = (paired.DeSCORT - paired.Original).to_numpy()
+        statistic, p = (0., 1.) if np.allclose(delta, 0, atol=1e-12) else wilcoxon(
+            delta, alternative='two-sided', zero_method='wilcox', method='auto')
+        test_rows.append(dict(metric=pair, n_genes=len(paired),
+            statistic=float(statistic), p_two_sided=float(p)))
+    tests = pd.DataFrame(test_rows)
+    order = np.argsort(tests.p_two_sided.to_numpy())
+    adjusted = np.minimum.accumulate(
+        (tests.p_two_sided.to_numpy()[order] * len(pairs) / np.arange(1,len(pairs)+1))[::-1])[::-1]
+    q = np.empty(len(pairs)); q[order] = np.minimum(adjusted, 1.)
+    tests['q_BH'] = q
+    upper_ci = np.zeros(len(pairs))
+    def bootstrap_mean(values, seed):
+        rng = np.random.default_rng(seed)
+        means = values[rng.integers(0, len(values), size=(args.bootstraps, len(values)))].mean(axis=1)
+        return np.quantile(means, [.025, .975])
+    fig, ax = plt.subplots(figsize=(4.2, 3.8), dpi=300)
+    for method, offset in [('DeSCORT', -0.18), ('Original', 0.18)]:
+        means, lows, highs = [], [], []
+        for index, pair in enumerate(pairs):
+            values = retrieval.loc[retrieval.method.eq(method) & retrieval.metric.eq(pair), 'MRR'].to_numpy()
+            mean, ci = values.mean(), bootstrap_mean(values, args.seed + index)
+            means.append(mean); lows.append(mean - ci[0]); highs.append(ci[1] - mean)
+            upper_ci[index] = max(upper_ci[index], ci[1])
+            ax.text(index * 1.2 + offset, ci[1] + .012, f'{mean:.3f}', ha='center', va='bottom',
+                    fontsize=9, fontweight='bold', color='black', zorder=5)
+        ax.bar(np.arange(3) * 1.2 + offset, means, width=0.32, color=METHOD_COLORS[method], alpha=METHOD_FILL_ALPHA, label=method)
+        ax.errorbar(np.arange(3) * 1.2 + offset, means, yerr=[lows, highs], fmt='none', color='#26323A', capsize=3, linewidth=0.8, zorder=4)
+    ax.set_xticks(np.arange(3) * 1.2, [pair + f"\n(n={len(retrieval.loc[retrieval.method.eq('DeSCORT') & retrieval.metric.eq(pair)])})" for pair in pairs])
+    ax.set_ylabel('Mean reciprocal target rank')
+    ax.set_title(f'True-target retrieval ({candidates} candidate genes)', fontsize=10, weight='bold', pad=12)
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc='lower center', bbox_to_anchor=(.54, .015),
+               ncol=2, frameon=False, fontsize=8)
+    height = float(upper_ci.max()) + .075
+    for index, row in tests.iterrows():
+        ax.plot([index*1.2-.18,index*1.2-.18,index*1.2+.18,index*1.2+.18],
+                [height-.01,height,height,height-.01],color='black',linewidth=.9)
+        stars = ('****' if row.q_BH < .0001 else '***' if row.q_BH < .001
+                 else '**' if row.q_BH < .01 else '*' if row.q_BH < .05 else 'ns')
+        ax.text(index*1.2,height+.008,stars,ha='center',va='bottom',fontsize=11,weight='bold')
+    ax.set_ylim(0, float(upper_ci.max()) + .15)
+    fig.mrr_test_statistics = tests
+    ax.grid(False); ax.set_axisbelow(True)
+    ax.set_xlim(-.6, 3.0)
+    fig.subplots_adjust(left=.15, right=.97, bottom=.26, top=.86)
+    fig.canvas.draw()
+    # Match the standalone Hit plot: .32 data units over a 3.6-unit axis,
+    # whose physical width is 4.2 inches * .82 = 3.444 inches.
+    width_inches = .32 / 3.6 * 3.444
+    axis_inches = ax.get_window_extent().width / fig.dpi
+    bar_width = width_inches / axis_inches * (ax.get_xlim()[1] - ax.get_xlim()[0])
+    for bar in ax.patches:
+        center = bar.get_x() + bar.get_width() / 2
+        bar.set_width(bar_width)
+        bar.set_x(center - bar_width / 2)
+    return fig
+
+
+def plot_profile_hits(retrieval, root, args):
+    """Compute unchanged Hit statistics and export only retained combined views."""
+    pairs = ['Compound–Crispr', 'Compound–Orf', 'Crispr–Orf']
+    if retrieval.duplicated(['method', 'metric', 'Gene', 'source_profile']).any():
+        raise ValueError('Duplicate retrieval query identity')
     counts = retrieval.n_candidate_targets.unique()
     if len(counts) != 1 or counts[0] < 1:
         raise ValueError('Inconsistent retrieval candidate counts')
     candidates = int(counts[0])
-    mpl.rcParams.update({'font.family': 'sans-serif',
-        'font.sans-serif': [args.font_family, 'DejaVu Sans'], 'font.size': 8,
-        'pdf.fonttype': 42, 'svg.fonttype': 'none',
-        'axes.spines.top': False, 'axes.spines.right': False})
-    fig, axes = plt.subplots(2, 2, figsize=(7.2, 6.3), dpi=300)
     rows = []
-    for panel, (ax, k) in enumerate(zip(axes.flat, [1, 5, 10, 20])):
-        for method, offset in [('DeSCORT', -.18), ('Original', .18)]:
-            means, lows, highs = [], [], []
+    for k in [1, 5, 10, 20]:
+        for method in ['DeSCORT', 'Original']:
             for index, pair in enumerate(pairs):
-                frame = retrieval.loc[retrieval.method.eq(method) & retrieval.metric.eq(pair)].sort_values('Gene')
+                frame = retrieval.loc[retrieval.method.eq(method) & retrieval.metric.eq(pair)].sort_values(['Gene', 'source_profile'])
                 values = frame[f'Hit_at_{k}'].to_numpy(dtype=float)
                 if not len(values) or not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
                     raise ValueError(f'Invalid Hit values: {method}, {pair}, {k}')
                 mean = float(values.mean())
                 rng = np.random.default_rng(args.seed + index)
-                # Resample observed genes, retaining the existing within-gene compound mean.
                 boot = values[rng.integers(0, len(values), size=(args.bootstraps, len(values)))].mean(axis=1)
                 lo, hi = np.quantile(boot, [.025, .975])
-                means.append(mean); lows.append(mean-lo); highs.append(hi-mean)
-                rows.append(dict(method=method, metric=pair, top_k=k, n_genes=len(values),
+                rows.append(dict(method=method, metric=pair, top_k=k, n_genes=frame.Gene.nunique(), n_queries=len(values),
                     n_candidate_targets=candidates, mean_hit=mean, ci95_low=lo, ci95_high=hi))
-            ax.bar(np.arange(3)+offset, means, width=.32, color=colors[method], alpha=.75, label=method)
-            ax.errorbar(np.arange(3)+offset, means, yerr=[lows, highs], fmt='none',
-                        color='#26323A', capsize=3, linewidth=.8)
-        ax.axhline(min(k/candidates, 1.), color='#7E8A90', linewidth=.8,
-                   linestyle='--', label='Uniform-random rank')
-        ax.set_xticks(np.arange(3), ['Compound–\nCrispr', 'Compound–\nOrf', 'Crispr–Orf'])
-        ax.set_ylabel(f'Hit@{k} (higher = better)')
-        ax.set_title(f'Hit@{k}', fontsize=9, pad=9)
-        ax.set_ylim(bottom=0)
-        ax.text(-.13, 1.06, chr(97+panel), transform=ax.transAxes,
-                weight='bold', fontsize=9, va='bottom')
-        ax.grid(axis='y', color='#E7EBEE', linewidth=.5); ax.set_axisbelow(True)
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc='upper center', bbox_to_anchor=(.5,.99),
-               ncol=3, frameon=False, fontsize=8)
-    fig.subplots_adjust(left=.105, right=.985, bottom=.09, top=.87, wspace=.32, hspace=.58)
-    figure_dir, qa = root/'figures', root/'qa'
-    figure_dir.mkdir(parents=True, exist_ok=True); qa.mkdir(parents=True, exist_ok=True)
-    name = 'figure4_true_target_retrieval_Hit'
+    summary = pd.DataFrame(rows)
+    summary.to_csv(root/'results/profile_Hit_plot_summary.csv', index=False)
+    exported = plot_profile_hit_exports(summary, root, args)
+    exported.extend(plot_profile_hit_bars_lines(retrieval, summary, root, args))
+    return exported
+
+
+def plot_profile_hit_exports(summary, root, args):
+    """Export the retained grouped Hit@5/10/20 chart from saved statistics."""
+    from tempfile import TemporaryDirectory
+    pairs = ['Compound–Crispr', 'Compound–Orf', 'Crispr–Orf']
+    labels = ['Compound–CRISPR', 'Compound–ORF', 'CRISPR–ORF']
+    colors = METHOD_COLORS
+    if summary.duplicated(['method', 'metric', 'top_k']).any():
+        raise ValueError('Duplicate Hit summary identity')
+    mpl.rcParams.update({'font.family': 'sans-serif',
+        'font.sans-serif': [args.font_family, 'DejaVu Sans'], 'font.size': 8,
+        'pdf.fonttype': 42, 'svg.fonttype': 'none',
+        'axes.spines.top': False, 'axes.spines.right': False})
+    figure_dir = root / 'figures'
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    exported = []
+    with TemporaryDirectory(prefix='profile_hit_exports_') as temporary:
+        for ks in [(5, 10, 20)]:
+            fig, ax = plt.subplots(figsize=(7.2, 3.8))
+            identities = [(pair, k) for pair in pairs for k in ks]
+            positions = np.array([i * (len(ks) + .8) + j
+                                  for i in range(3) for j in range(len(ks))])
+            for method, offset in [('DeSCORT', -.18), ('Original', .18)]:
+                selected = summary.set_index(['method', 'metric', 'top_k']).loc[
+                    [(method, pair, k) for pair, k in identities]]
+                means = selected.mean_hit.to_numpy()
+                errors = np.array([means-selected.ci95_low.to_numpy(),
+                                   selected.ci95_high.to_numpy()-means])
+                ax.bar(positions+offset, means, width=.32, color=colors[method],
+                       alpha=.75, label=method)
+                ax.errorbar(positions+offset, means, yerr=errors, fmt='none',
+                            color='#26323A', capsize=3, linewidth=.8)
+            for index, (position, (pair, k)) in enumerate(zip(positions, identities)):
+                candidates = summary.loc[summary.metric.eq(pair) & summary.top_k.eq(k),
+                                         'n_candidate_targets'].unique()
+                if len(candidates) != 1:
+                    raise ValueError('Inconsistent Hit candidate counts')
+                baseline = min(k / float(candidates[0]), 1.)
+                ax.plot([position-.44, position+.44], [baseline, baseline],
+                        color='#7E8A90', linewidth=.8, linestyle='--',
+                        label='Uniform-random rank' if index == 0 else '_nolegend_')
+            ax.set_xticks(positions, [f'Hit@{k}' for _, k in identities])
+            for index, label in enumerate(labels):
+                center = positions[index*len(ks):(index+1)*len(ks)].mean()
+                ax.text(center, -.20, label, transform=ax.get_xaxis_transform(),
+                        ha='center', va='top', fontsize=8)
+            title, suffix = 'True-target retrieval: Hit@5, Hit@10 and Hit@20', 'Hit_5_10_20'
+            fig.subplots_adjust(left=.10, right=.985, bottom=.25, top=.78)
+            ax.set_ylabel('Hit rate (higher = better)')
+            ax.set_ylim(bottom=0)
+            ax.set_title(title, fontsize=10, pad=40)
+            ax.grid(axis='y', color='#E7EBEE', linewidth=.5)
+            ax.set_axisbelow(True)
+            ax.legend(loc='lower center', bbox_to_anchor=(.5, 1.015),
+                      ncol=3, frameon=False, fontsize=8)
+            stem = figure_dir / f'figure4_true_target_retrieval_{suffix}'
+            exported.append(export_figure(fig, stem, Path(temporary), args))
+            plt.close(fig)
+    return exported
+
+
+
+def plot_profile_hit_bars_lines(retrieval, summary, root, args):
+    """Save a separate figure per modality pair with bars, mean lines and existing 95% CIs."""
+    from tempfile import TemporaryDirectory
+    ks = [1, 5, 10, 20]
+    pairs = ['Compound–Crispr', 'Compound–Orf', 'Crispr–Orf']
+    labels = ['Compound–CRISPR', 'Compound–ORF', 'CRISPR–ORF']
+    colors = METHOD_COLORS
+    mpl.rcParams.update({'font.family': 'sans-serif',
+        'font.sans-serif': [args.font_family, 'DejaVu Sans'], 'font.size': 8,
+        'pdf.fonttype': 42, 'svg.fonttype': 'none',
+        'axes.spines.top': False, 'axes.spines.right': False})
+    if retrieval.duplicated(['method', 'metric', 'Gene', 'source_profile']).any():
+        raise ValueError('Duplicate Hit query observations')
+    if summary.duplicated(['method', 'metric', 'top_k']).any():
+        raise ValueError('Duplicate Hit summary statistics')
+    hit_spacing = .8
+    exported = []
+    upper = min(1., float(summary.ci95_high.max()) * 1.18)
+    for panel, (pair, label) in enumerate(zip(pairs, labels)):
+        fig, ax = plt.subplots(figsize=(4.2, 3.8))
+        x = np.arange(len(ks)) * hit_spacing
+        for method, offset in [('DeSCORT', -.18), ('Original', .18)]:
+            observed = retrieval.loc[retrieval.method.eq(method) & retrieval.metric.eq(pair)].sort_values(['Gene', 'source_profile'])
+            stats = summary.loc[summary.method.eq(method) & summary.metric.eq(pair)].set_index('top_k').loc[ks]
+            values = observed[[f'Hit_at_{k}' for k in ks]].to_numpy(dtype=float)
+            if not len(values) or not np.isfinite(values).all():
+                raise ValueError(f'Invalid Hit observations: {method}, {pair}')
+            if not np.allclose(values.mean(axis=0), stats.mean_hit):
+                raise ValueError(f'Observed Hit means disagree with summary: {method}, {pair}')
+            means = stats.mean_hit.to_numpy()
+            lows, highs = stats.ci95_low.to_numpy(), stats.ci95_high.to_numpy()
+            ax.bar(x+offset, means, width=.32, color=colors[method], alpha=METHOD_FILL_ALPHA,
+                   label=method, zorder=2)
+            ax.plot(x+offset, means, color=colors[method], linewidth=1.3,
+                    marker=None, zorder=3)
+            ax.errorbar(x+offset, means, yerr=[means-lows, highs-means],
+                        fmt='none', ecolor='black', capsize=3,
+                        elinewidth=1., zorder=4)
+            for xpos, mean, high in zip(x+offset, means, highs):
+                ax.text(xpos, high+.012, f'{mean:.3f}', ha='center', va='bottom',
+                        fontsize=7, fontweight='bold', color='black', zorder=5)
+        candidates = observed.n_candidate_targets.unique()
+        if len(candidates) != 1:
+            raise ValueError('Inconsistent candidate counts')
+        ax.set_title(label + f' (n={len(observed)})', fontsize=10, weight='bold', pad=12)
+        ax.set_xticks(x, [f'Hit@{k}' for k in ks])
+        ax.set_xlim(-.6, x[-1]+.6)
+        ax.set_ylim(0, upper)
+        ax.grid(False)
+        ax.set_axisbelow(True)
+        ax.set_ylabel('Hit rate')
+        handles, legend_labels = ax.get_legend_handles_labels()
+        ordered = ['DeSCORT', 'Original']
+        by_label = dict(zip(legend_labels, handles))
+        fig.legend([by_label[name] for name in ordered], ordered,
+                   loc='lower center', bbox_to_anchor=(.54, .015), ncol=2,
+                   frameon=False, fontsize=8)
+        fig.subplots_adjust(left=.15, right=.97, bottom=.26, top=.86)
+        sys.path.insert(0, str(args.qa_tools_dir))
+        from audit_panel_alignment import require_matplotlib_panel_alignment
+        fig.canvas.draw()
+        suffix = ['Compound_CRISPR', 'Compound_ORF', 'CRISPR_ORF'][panel]
+        name = f'figure4_true_target_retrieval_Hit_1_5_10_20_bars_lines_{suffix}'
+        qa = root / 'qa'
+        qa.mkdir(parents=True, exist_ok=True)
+        require_matplotlib_panel_alignment(fig,
+            json_out=str(qa / f'{name}.alignment.json'), strict=True)
+        stem = root / 'figures' / name
+        with TemporaryDirectory(prefix='profile_hit_bars_lines_') as temporary:
+            exported.append(export_figure(fig, stem, Path(temporary), args))
+        plt.close(fig)
+    exported.append(plot_profile_hit_bars_lines_combined(summary, root, args))
+    return exported
+
+
+def plot_profile_hit_bars_lines_combined(summary, root, args):
+    """Export the three-panel Hit comparison without a random-ranking baseline."""
+    from tempfile import TemporaryDirectory
+    sys.path.insert(0, str(args.qa_tools_dir))
+    from audit_panel_alignment import require_matplotlib_panel_alignment
+    ks = [1, 5, 10, 20]
+    pairs = ['Compound–Crispr', 'Compound–Orf', 'Crispr–Orf']
+    labels = ['Compound–CRISPR', 'Compound–ORF', 'CRISPR–ORF']
+    fig, axes = plt.subplots(1, 3, figsize=(10.4, 3.7), sharey=True)
+    upper = min(1., float(summary.ci95_high.max()) * 1.18)
+    x = np.arange(4)*.8
+    for panel, (ax, pair, label) in enumerate(zip(axes, pairs, labels)):
+        for method, offset in [('DeSCORT', -.18), ('Original', .18)]:
+            stats = summary.loc[summary.method.eq(method) & summary.metric.eq(pair)].set_index('top_k').loc[ks]
+            means = stats.mean_hit.to_numpy()
+            ax.bar(x+offset, means, width=.32, color=METHOD_COLORS[method],
+                   alpha=METHOD_FILL_ALPHA, label=method, zorder=2)
+            ax.plot(x+offset, means, color=METHOD_COLORS[method], linewidth=1.3, zorder=3)
+            ax.errorbar(x+offset, means,
+                yerr=[means-stats.ci95_low.to_numpy(),stats.ci95_high.to_numpy()-means],
+                fmt='none', ecolor='black', capsize=3, elinewidth=1., zorder=4)
+            for xpos, mean, high in zip(x+offset, means, stats.ci95_high.to_numpy()):
+                ax.text(xpos, high+.012, f'{mean:.3f}', ha='center', va='bottom',
+                        fontsize=7, fontweight='bold', color='black', zorder=5)
+        ax.set_title(label+f' (n={int(stats.n_queries.iloc[0])})',fontsize=10,weight='bold',pad=12)
+        ax.set_xticks(x,[f'Hit@{k}' for k in ks]);ax.set_xlim(-.6,3.0);ax.set_ylim(0,upper)
+        ax.grid(False);ax.set_axisbelow(True)
+        ax.text(-.10,1.12,chr(97+panel),transform=ax.transAxes,fontsize=11,weight='bold',va='bottom')
+    axes[0].set_ylabel('Hit rate')
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels,loc='upper center',bbox_to_anchor=(.52,.98),ncol=2,frameon=False,fontsize=9)
+    fig.subplots_adjust(left=.07,right=.985,bottom=.14,top=.74,wspace=.22)
+    name='figure4_true_target_retrieval_Hit_1_5_10_20_bars_lines'
     fig.canvas.draw()
-    require_matplotlib_panel_alignment(fig, json_out=str(qa/f'{name}.alignment.json'),
-        tolerance_pt=1.5, gutter_tolerance_pt=1.5, require_panel_labels=True, strict=True)
-    exported = export_figure(fig, figure_dir/name, qa, args)
+    require_matplotlib_panel_alignment(fig,json_out=str(root/'qa'/f'{name}.alignment.json'),
+        require_panel_labels=True,strict=True)
+    with TemporaryDirectory(prefix='profile_hit_combined_') as temporary:
+        exported=export_figure(fig,root/'figures'/name,Path(temporary),args)
     plt.close(fig)
-    pd.DataFrame(rows).to_csv(root/'results/profile_Hit_plot_summary.csv', index=False)
     return exported
 
 
@@ -1055,13 +1348,14 @@ def export_figure(fig, stem, qa_dir, args):
     formats = list(dict.fromkeys(getattr(args, 'figure_formats', ['png', 'pdf'])))
     if not formats or set(formats) - {'png', 'pdf', 'svg', 'tiff'}:
         raise ValueError('Choose one or more of png, pdf, svg, tiff')
+    # Determine layout from the descriptive name before assigning its number.
+    fixed_canvas = (stem.name == 'figure1_paired_gene_distance_distributions'
+                    or stem.name.startswith('top_k_overlap_curves_pca'))
+    stem = figure_stem(stem)
     paths = {
         'png': stem.with_suffix('.png'), 'pdf': stem.with_suffix('.pdf'),
         'svg': stem.with_suffix('.svg'), 'tiff': stem.with_suffix('.tiff'),
     }
-    # Preserve the same exact canvas for these two comparison figures.
-    fixed_canvas = (stem.name == 'figure1_paired_gene_distance_distributions'
-                    or stem.name.startswith('top_k_overlap_curves_pca'))
     for extension in formats:
         options = {'bbox_inches': None if fixed_canvas else 'tight'}
         if extension in {'png', 'tiff'}:
@@ -1078,6 +1372,7 @@ def export_figure(fig, stem, qa_dir, args):
 
 
 def audit_pdf(pdf, qa_dir, args):
+    qa_dir = qa_directory()
     qa_dir.mkdir(parents=True, exist_ok=True)
     for tool, extra in [
         ('audit_pdf_text.py', ['--min-pt', '5', '--json']),
@@ -1087,7 +1382,7 @@ def audit_pdf(pdf, qa_dir, args):
                              capture_output=True, text=True)
         (qa_dir / f'{pdf.stem}.{tool.removesuffix(".py")}.log').write_text(run.stdout + run.stderr)
         if run.returncode:
-            raise RuntimeError(f'PDF audit failed: {pdf.name}, {tool}; see {qa_dir}')
+            raise RuntimeError(f'PDF audit failed: {pdf.name}, {tool}\n{run.stdout}\n{run.stderr}')
 
 
 def run_temporal(args):
@@ -1137,12 +1432,16 @@ def parse_args():
     p.add_argument('--raw-feature-list', type=Path, required=True)
     p.add_argument('--feature-vocab', type=Path, required=True)
     p.add_argument('--target-modalities', choices=['crispr', 'orf'], nargs='+', required=True)
+    p.add_argument('--compound-metadata', type=Path, required=True,
+                   help='Compound TSV/CSV with broad_sample, smiles and InChIKey for exact-ID candidate annotation')
     p.add_argument('--batch-scope', choices=['primary', 'all'], required=True)
     p.add_argument('--temporal-representation', choices=['pca95', 'native'], required=True)
     p.add_argument('--reference-seed', type=int, required=True)
     p.add_argument('--descort-top-k', type=int, required=True)
     p.add_argument('--original-worse-than', type=int, required=True)
     p.add_argument('--minimum-rank-gain', type=int, required=True)
+    p.add_argument('--minimum-time-combinations', type=int, choices=range(1, 5), default=3)
+    p.add_argument('--time-count-mode', choices=['at-least', 'exact'], default='at-least')
     p.add_argument('--dry-run', action='store_true')
     args = p.parse_args()
     for name, value in vars(args).items():
@@ -1196,17 +1495,16 @@ def write_combined_report(args):
     ]
     tables = []
     if 'comparison' in args.stages:
-        table = pd.read_csv(args.output_dir / 'profile_comparison/results/true_target_retrieval_summary.csv')
+        table = pd.read_csv(args.output_dir / 'profile_comparison/results/true_target_retrieval_query_summary.csv')
         table['workflow'] = 'pooled_profiles'
         table['comparison'] = table.metric
-        table['unit'] = 'gene; compound profiles averaged within each gene'
         table['tie_rule'] = 'average rank'
         tables.append(table)
         definitions += [
             '## 聚合 profile 比较',
             '全部时间点合并聚合；各表示对全部 profile 独立拟合 PCA。候选为匹配的非对照基因。'
-            '多 Compound 先在同基因内平均，再对基因等权；并列取平均名次。包括 Compound→CRISPR、Compound→ORF、CRISPR→ORF。',
-            '[完整比较报告与 6 张图](profile_comparison/REPORT_zh.md)',
+            'Compound–target 配对直接等权，不在基因内平均；CRISPR–ORF 每基因一次。并列取平均名次。包括 Compound→CRISPR、Compound→ORF、CRISPR→ORF。',
+            '[完整比较报告与图形](profile_comparison/REPORT_zh.md)',
             'Profile Hit@K figures: see the profile comparison report for the selected export formats.',
         ]
     if 'temporal' in args.stages:
@@ -1227,5 +1525,126 @@ def write_combined_report(args):
     definitions += ['## 解读边界',
                     '较小绝对距离、Top-k overlap 和余弦符号一致性不能单独证明靶点识别准确。'
                     '数据参与过微调；结果是描述性/探索性分析，不是独立实验重复、因果关系或泛化验证。',
-                    '全部实际参数、执行状态见 run_manifest.json；图形字体、面板对齐、碰撞审查记录在各阶段 qa/ 下。']
+                    '实际参数见 run_parameters.csv，执行状态见 run_status.csv，顺序图号见 figure_index.csv；图形检查在临时目录完成后自动清理。']
     (args.output_dir / 'REPORT_zh.md').write_text('\n\n'.join(definitions) + '\n', encoding='utf-8')
+
+
+def compare_saved_top_k_representations(args):
+    """Compare cached PCA95/native Model–Original rankings without refitting PCA."""
+    from tempfile import TemporaryDirectory
+    sources = {
+        'PCA95': {'DeSCORT': (args.model_pca95_dir, 'pca95'),
+                  'Original': (args.original_pca95_dir, 'pca95')},
+        'no_PCA95': {'DeSCORT': (args.model_no_pca95_dir, 'embedding256'),
+                     'Original': (args.original_no_pca95_dir, 'native')},
+    }
+    if args.overlap_curve_step < 1 or args.overlap_curve_max < args.overlap_curve_step or args.overlap_curve_max % args.overlap_curve_step:
+        raise ValueError('Maximum k must be a positive multiple of the step')
+    root = args.output_dir
+    figures, results = root / 'figures', root / 'results'
+    for folder in [figures, results]:
+        folder.mkdir(parents=True, exist_ok=True)
+    mpl.rcParams.update({'font.family': 'sans-serif', 'font.sans-serif': [args.font_family],
+        'font.size': 8, 'pdf.fonttype': 42, 'svg.fonttype': 'none',
+        'axes.spines.top': False, 'axes.spines.right': False, 'axes.linewidth': .8})
+    sys.path.insert(0, str(args.qa_tools_dir))
+    from audit_panel_alignment import require_matplotlib_panel_alignment
+
+    def save_plot(fig, name):
+        try:
+            with TemporaryDirectory(prefix='top_k_pca_comparison_check_') as temporary:
+                check_dir = Path(temporary)
+                require_matplotlib_panel_alignment(fig, axes=fig.axes,
+                    json_out=check_dir / f'{name}.alignment.json',
+                    tolerance_pt=1.5, gutter_tolerance_pt=1.5, require_panel_labels=False, strict=True)
+                for extension in args.figure_formats:
+                    fig.savefig(figures / f'{name}.{extension}', dpi=args.dpi, facecolor='white')
+                pdf = figures / f'{name}.pdf'
+                if 'pdf' not in args.figure_formats:
+                    pdf = check_dir / f'{name}.pdf'
+                    fig.savefig(pdf, facecolor='white')
+                audit_pdf(pdf, check_dir, args)
+        finally:
+            plt.close(fig)
+
+    curves, profiles, pair_keys, audits = {}, {}, {}, []
+    fields = {'Compound–Crispr': 'Distance_to_CRISPR', 'Compound–Orf': 'Distance_to_ORF',
+              'Crispr–Orf': 'Distance_CRISPR_ORF'}
+    for representation, methods in sources.items():
+        per_method = {}
+        for method, (directory, suffix) in methods.items():
+            pairs_file = directory / 'results' / f'compound_crispr_orf_pairs_{suffix}.csv'
+            frame = pd.read_csv(pairs_file)
+            keys = ['Gene', 'Compound', 'Crispr', 'Orf']
+            if frame.duplicated(keys).any() or not np.isfinite(frame[list(fields.values())].to_numpy()).all():
+                raise ValueError(f'Duplicate pairs or nonfinite distances: {pairs_file}')
+            pair_keys[(representation, method)] = set(frame[keys].itertuples(index=False, name=None))
+            profiles[(representation, method)] = pd.read_parquet(directory / 'results' / 'perturbation_profiles.parquet')
+            summary = json.loads((directory / 'results' / f'summary_{suffix}.json').read_text())
+            per_method[method] = frame.groupby('Gene')[list(fields.values())].mean().rename(columns={v: k for k, v in fields.items()})
+            audits.append(dict(representation=representation, method=method, input_directory=str(directory),
+                pairs_file=str(pairs_file), pairs_sha256=sha256_file_set([pairs_file], directory),
+                profiles=len(profiles[(representation, method)]), matched_pairs=len(frame),
+                matched_genes=frame.Gene.nunique(), analysis_dimensions=summary['analysis_dimensions'],
+                input_wells=summary['input_wells']))
+        if pair_keys[(representation, 'DeSCORT')] != pair_keys[(representation, 'Original')]:
+            raise ValueError(f'Model and Original matched-pair identities differ: {representation}')
+        common = sorted(set(per_method['DeSCORT'].index) & set(per_method['Original'].index))
+        rows = [dict(Gene=gene, metric=metric,
+                     DeSCORT=per_method['DeSCORT'].at[gene, metric],
+                     Original=per_method['Original'].at[gene, metric])
+                for metric in fields for gene in common]
+        distances = pd.DataFrame(rows)
+        distances.to_csv(results / f'paired_gene_distances_{representation.lower()}.csv', index=False)
+        fig, curve = prepare_top_k_overlap(distances, args)
+        fig.axes[0].set_title('Model–Original top-k ranking agreement | ' + representation.replace('_', ' '),
+                             fontsize=10, weight='bold', pad=28)
+        save_plot(fig, f'top_k_overlap_curves_{representation.lower()}')
+        curve.to_csv(results / f'top_k_overlap_curves_{representation.lower()}.csv', index=False)
+        curves[representation] = curve
+    for method in ['DeSCORT', 'Original']:
+        pd.testing.assert_frame_equal(profiles[('PCA95', method)], profiles[('no_PCA95', method)], check_exact=True)
+        if pair_keys[('PCA95', method)] != pair_keys[('no_PCA95', method)]:
+            raise ValueError(f'Paired identities changed between representations: {method}')
+    changes = curves['PCA95'].merge(curves['no_PCA95'], on=['comparison', 'top_k'],
+        suffixes=('_pca95', '_no_pca95'), validate='one_to_one')
+    changes['overlap_change_no_pca95_minus_pca95'] = changes.overlap_fraction_no_pca95 - changes.overlap_fraction_pca95
+    changes.to_csv(results / 'pca95_vs_no_pca95_overlap_changes.csv', index=False)
+    pd.DataFrame(audits).to_csv(results / 'input_audit.csv', index=False)
+    if args.reference_curve.is_file():
+        reference = pd.read_csv(args.reference_curve)
+        check = curves['PCA95'].merge(reference, on=['comparison', 'top_k'], suffixes=('_new', '_reference'), validate='one_to_one')
+        if len(check) != len(curves['PCA95']):
+            raise ValueError('Reference curve thresholds do not match')
+        np.testing.assert_allclose(check.overlap_fraction_new, check.overlap_fraction_reference, atol=1e-12, rtol=0)
+        check.to_csv(results / 'reference_pca95_curve_validation.csv', index=False)
+    else:
+        raise FileNotFoundError(args.reference_curve)
+    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.2), dpi=args.dpi)
+    fig.subplots_adjust(left=.055, right=.985, bottom=.25, top=.85, wspace=.24)
+    for ax, label in zip(axes, curves['PCA95'].comparison.unique()):
+        for representation, color in [('PCA95', '#0072B5'), ('no_PCA95', '#BC3C28')]:
+            subset = curves[representation].loc[curves[representation].comparison.eq(label)]
+            ax.plot(subset.top_k, subset.overlap_fraction, color=color, linewidth=1.3,
+                    marker='o', markersize=3, label=representation.replace('_', ' '))
+        ax.set(xlim=(3, args.overlap_curve_max + 2), ylim=(0, 1.02),
+               xlabel='Top-k list size', ylabel='Shared fraction')
+        ax.set_xticks(sorted(curves['PCA95'].top_k.unique())[1::2])
+        ax.set_title(label, fontsize=10, weight='bold', pad=9)
+        ax.grid(axis='y', color='#E7EBEE', linewidth=.5)
+        ax.set_axisbelow(True)
+        ax.tick_params(labelsize=8)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc='lower center',
+               bbox_to_anchor=(.5, .035), ncol=2, fontsize=8, frameon=False)
+    save_plot(fig, 'top_k_overlap_curves_pca95_vs_no_pca95')
+    selected = changes.loc[changes.top_k.isin([20, 50, 100])]
+    lines = ['# PCA95 versus no-PCA95 Top-k ranking overlap', '',
+        'Each curve compares Model and Original top-k gene lists. Compound-pair distances are averaged within each target gene; CRISPR–ORF contributes one distance per gene. Smaller cosine distance ranks first; ties are sorted by gene name. Controls are excluded. Both representations use the same 160 noncontrol genes, and the same profiles/pair identities. No PCA is fitted by this comparison.', '',
+        'The PCA95 curves reproduce the existing reference curves within 1e-12. The no-PCA95 curves use cached 256-dimensional model embeddings and 3310-dimensional Original features. PCA95 uses independently fitted 40-dimensional model and 18-dimensional Original representations.', '',
+        '| Pair | k | PCA95 | No PCA95 | Change |', '| --- | ---: | ---: | ---: | ---: |']
+    for row in selected.itertuples():
+        lines.append(f'| {row.comparison} | {row.top_k} | {row.overlap_fraction_pca95:.1%} | {row.overlap_fraction_no_pca95:.1%} | {row.overlap_change_no_pca95_minus_pca95:+.1%} |')
+    lines += ['', 'Overlap measures ranking agreement between Model and Original; it is not a target-retrieval accuracy score. Original includes 40 extra CRISPR DMSO wells, as documented in the source analyses. Controls are excluded from overlap lists, but the reference PCA fits included their profiles.', '',
+        'Only the Top-k overlap workflow is run. Distances, MRR/Hit and other profile-comparison figures are not regenerated. PNG/PDF exports passed temporary alignment, font and collision checks. No persistent QA directory is created.']
+    (root / 'README.md').write_text('\n'.join(lines) + '\n')
+    return selected[['comparison', 'top_k', 'overlap_fraction_pca95', 'overlap_fraction_no_pca95', 'overlap_change_no_pca95_minus_pca95']]
