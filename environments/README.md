@@ -1,10 +1,10 @@
-# 环境记录
+# Environment Records
 
-本机使用 `DeSCORT` 环境，Python 3.9.15。`environment.yml` 和 `requirement.txt` 记录原服务器的完整环境快照，包含额外工具及已知版本约束冲突，不是跨平台锁文件。新建环境及 PyTorch、DeepSpeed 安装步骤见根目录 README。
+This machine uses the `DeSCORT` environment with Python 3.9.15. `environment.yml` and `requirement.txt` record a full environment snapshot from the original server, including additional tools and known version-constraint conflicts; they are not cross-platform lock files. See the root README for creating an environment and installing PyTorch and DeepSpeed.
 
 ```bash
 conda activate DeSCORT
 python -m pip install -e .
 ```
 
-CUDA/DeepSpeed 单独按训练机器配置。scIB、R/rpy2、DESC/TensorFlow、GEARS、STATE 与 UniMol2 等后端使用各自原环境；不要把它们都塞进最小推理环境。本次未重新创建全部第三方方法环境。
+Configure CUDA/DeepSpeed for the training machine separately. Backends such as scIB, R/rpy2, DESC/TensorFlow, GEARS, STATE, and UniMol2 use their respective original environments; do not put all of them into the minimal inference environment. Not all third-party method environments were recreated during reorganization.

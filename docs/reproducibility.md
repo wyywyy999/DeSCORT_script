@@ -1,16 +1,16 @@
-# 复现约定
+# Reproducibility Conventions
 
-本次整理未重跑论文全部训练。安装、CPU 合成链路、现有小样本测试与命令行检查的结果见整理验证报告，不能替代真实 GPU 训练或论文指标复现。
+The reorganization did not rerun all training from the paper. Installation, synthetic CPU pipelines, existing small-sample tests, and CLI checks are documented in the historical reorganization validation report. They do not replace actual GPU training or reproduction of paper metrics.
 
-每次实验保存：路径配置、最终 argv、种子、环境版本、模型 `config.json`、数据划分、特征集合/顺序、词表与条件向量的校验值、检查点与输出目录。示例配置会显式覆盖部分参数，是使用示例，不是原论文最终超参数。
+For each experiment, save path configuration, final argv, random seeds, environment versions, model `config.json`, data splits, feature sets/order, vocabulary and condition-vector checksums, checkpoints, and output directories. Example configurations explicitly override some arguments; they are usage examples rather than the paper's final hyperparameters.
 
-必须特别保持：
+Preserve the following distinctions:
 
-1. `DataArguments`、`ModelArguments`、模型配置和 Bash 参数分别有自己的默认值。例如 `marginal_quantile_weight` 在参数类与模型配置中的默认值不同，应保存最终有效值。
-2. 空文件筛选列表保留原实现含义；不要擅自替换为某组 plate。
-3. 生物学 UMAP 的查询近邻分析只在显式指定查询基因时执行，避免改变原有流程。
-4. virtual-cell 的 unseen 扰动与跨细胞系任务分别记录训练/测试条件、是否 few-shot、控制抽样和特征轴。
-5. 连续形态数据的差异检验、PDS、表达/分布指标使用现有 `vc` 定义；选择 legacy 与 VCC2026 指标族时写明口径。
-6. 基线需使用相同评估输入、扰动集合、feature axis、对照规则和样本/群体聚合定义。
+1. `DataArguments`, `ModelArguments`, model configuration, and Bash arguments have separate defaults. For example, `marginal_quantile_weight` differs between argument-class and model-configuration defaults. Record the final effective value.
+2. Empty file-selection lists retain the original implementation's meaning; do not silently replace them with particular plates.
+3. Biological UMAP query-neighbor analysis runs only when query genes are explicitly supplied, avoiding changes to the original workflow.
+4. For virtual-cell unseen-perturbation and cross-cell-line tasks, record train/test conditions, few-shot status, control sampling, and feature axes separately.
+5. Differential tests, PDS, and expression/distribution metrics on continuous morphology follow the existing `vc` definitions. State explicitly whether legacy or VCC2026 metric families are used.
+6. Baselines must use the same evaluation inputs, perturbation sets, feature axes, control rules, and sample/population aggregation definitions.
 
-原项目的输出目录只作为历史结果读取来源；新实验建议全部写到新仓库的 `outputs/` 或专用外部新目录。
+Original-project output directories serve only as historical input sources. Write new experiments to the new repository's `outputs/` directory or a dedicated new external directory.

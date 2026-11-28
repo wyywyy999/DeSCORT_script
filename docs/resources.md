@@ -1,7 +1,7 @@
-# 外部资源
+# External Resources
 
-资源入口见 [resources/README.md](../resources/README.md) 和机器可读 [manifest](../resources/manifest.json)。原 `common_files` 保持原位，不复制大型 embedding。
+See [resources/README.md](../resources/README.md) and the machine-readable [manifest](../resources/manifest.json). The original `common_files` directory remains in place; large embedding files are not copied.
 
-新目录内 `PROJECT` 指向新仓库；生物学公共模块允许通过 `DESCORT_RESOURCE_ROOT` 与 `DESCORT_WORKSPACE_ROOT` 显式覆盖资源/工作区根路径。在当前嵌套布局下，默认可只读定位旧项目的 `common_files` 与 CellPainting 工作区。
+In the new copy, `PROJECT` points to the new repository. Shared biological modules allow resource/workspace roots to be overridden through `DESCORT_RESOURCE_ROOT` and `DESCORT_WORKSPACE_ROOT`. In the current nested layout, defaults can locate the original project's `common_files` and the CellPainting workspace for read-only reuse.
 
-其他处理和训练入口仍通过命令行传入资源路径；不要假定新目录含有原项目所有数据。CORUM/STRING、GO/KEGG、手工通路注释、ESM2/Morgan/UniMol2 的来源版本应随实验记录。生物学分析若未给离线基因集 JSON，原实现可能获取并缓存 Enrichr 库；离线复现时需提供固定库快照。
+Other preprocessing and training entry points still receive resource paths through the CLI. Do not assume that the new directory contains all original data. Record source versions for CORUM/STRING, GO/KEGG, manual pathway annotations, and ESM2/Morgan/UniMol2 resources with each experiment. Without an offline gene-set JSON, biological analysis may retrieve and cache Enrichr libraries; supply a fixed library snapshot for offline reproduction.

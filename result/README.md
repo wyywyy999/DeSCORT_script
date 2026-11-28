@@ -1,6 +1,6 @@
-# 教程结果图
+# Tutorial Result Figures
 
-这里集中保存各个 `tutorials/*/README.md` 展示的结果图及来源说明。目录按“教程编号 / 示例数据集”组织，图片使用相对于仓库的路径，便于本地和 GitHub 浏览。
+This directory collects figures displayed in `tutorials/*/README.md` and their provenance. Subdirectories follow the tutorial number / example dataset layout. Repository-relative image paths support both local and GitHub browsing.
 
 ```text
 result/
@@ -15,18 +15,18 @@ result/
         └── cluster3_enrichment.png
 ```
 
-| 已有示例 | 教程 | 图像目录 |
+| Available example | Tutorial | Image directory |
 |---|---|---|
-| A549 DMEM 生物学解释 | [07_biological](../tutorials/07_biological/README.md) | [07_biological/A549_DMEM](07_biological/A549_DMEM/README.md) |
+| A549 DMEM biological interpretation | [07_biological](../tutorials/07_biological/README.md) | [07_biological/A549_DMEM](07_biological/A549_DMEM/README.md) |
 
-其他教程添加图像时，沿用 `result/<教程目录名>/<示例数据集>/`，并记录图片来源。只有已有真实图像时才添加示例，不用空文件代替结果。
+When adding figures for other tutorials, use `result/<tutorial_directory>/<example_dataset>/` and record image provenance. Add examples only when actual images exist; do not use empty files as results.
 
-从 `tutorials/07_biological/README.md` 引用本目录的示例：
+Reference an image from `tutorials/07_biological/README.md` as follows:
 
 ```markdown
-![A549 通路 UMAP](../../result/07_biological/A549_DMEM/pathway_umap.png)
+![A549 pathway UMAP](../../result/07_biological/A549_DMEM/pathway_umap.png)
 ```
 
-完整分析运行的默认输出位置由各教程命令指定；当前 A549 示例写到 `outputs/07_biological/A549_DMEM/`。这里保留用于文档展示的图像副本，不会随分析重跑自动更新。复制新图片时，应同时更新来源记录。
+Each tutorial's commands determine the default output location for a complete analysis. The current A549 example writes to `outputs/07_biological/A549_DMEM/`. This directory retains copies for documentation and does not update automatically when an analysis is rerun. Update provenance records when copying new figures.
 
-Git 忽略规则允许本目录下的 PNG、JPEG、SVG、PDF、Markdown 和 JSON；数据、权重及日志仍受原有忽略规则控制。
+Git ignore rules allow PNG, JPEG, SVG, PDF, Markdown, and JSON files in this directory. Data, weights, and logs remain subject to the existing ignore rules.

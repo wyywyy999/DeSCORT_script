@@ -9,7 +9,6 @@ Generation can run independently after training. It does not require the Arrow t
 - Entry point: [generate_from_control.py](generate_from_control.py)
 - Bash launcher: [generate_from_control.sh](generate_from_control.sh)
 - Argument parsing and input validation: [src/descort/vc/generate_from_control.py](../../src/descort/vc/generate_from_control.py)
-- Chinese instructions: [README.zh-CN.md](README.zh-CN.md#补充--从对照按指定扰动和数量生成虚拟细胞)
 
 ## 1. Prepare the Inputs
 
